@@ -310,14 +310,27 @@ class Tier3CrossFeatureTest(E2ETestCase):
     # TC-X15: End-to-End Packaging & Verification Gatekeeper (Features 12 + 13 + 14)
     # ------------------------------------------------------------------------
     def test_cross_15_end_to_end_packaging_verification_gatekeeper(self) -> None:
-        """TC-X15: Verify all allowlisted project files conform to LF line endings, 0 BOM, and 0 secrets."""
-        for py_file in self.source_dir.glob("*.py"):
-            self.assert_no_cr(py_file)
-            self.assert_no_bom(py_file)
+        """TC-X15: Verify all allowlisted project files conform to LF line endings, 0 BOM, wOF2 magic, and 0 secrets."""
+        project_files = json.loads(
+            (self.repo_root / "packaging" / "project" / "project-files.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(project_files.get("schema"), 1)
+        allowlisted = project_files.get("files", [])
+        self.assertEqual(len(allowlisted), 36, f"Expected 36 allowlisted project files, got {len(allowlisted)}")
 
-        for sh_file in self.source_dir.glob("*.sh"):
-            self.assert_no_cr(sh_file)
-            self.assert_no_bom(sh_file)
+        for rel in allowlisted:
+            target = self.source_dir / Path(rel)
+            self.assertTrue(target.is_file(), f"Missing allowlisted file: {rel}")
+            if target.suffix.lower() == ".woff2":
+                self.assertTrue(target.read_bytes().startswith(b"wOF2"), f"Invalid wOF2 header: {rel}")
+            else:
+                self.assert_no_cr(target)
+                self.assert_no_bom(target)
+
+        for ext in ("*.py", "*.sh", "*.js", "*.json", "*.css"):
+            for text_file in self.source_dir.glob(ext):
+                self.assert_no_cr(text_file)
+                self.assert_no_bom(text_file)
 
         violations = scan_secrets(self.source_dir)
         self.assertEqual(len(violations), 0, f"Found secrets in source dir: {violations}")

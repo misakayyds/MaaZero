@@ -352,6 +352,21 @@ class Tier4WorkloadTest(E2ETestCase):
         hash_b = (dest_b / "project.sha256").read_text(encoding="utf-8").strip()
         self.assertEqual(hash_a, hash_b, "Bitwise non-deterministic project packaging detected")
 
+        # Verify static CSS and binary woff2 fonts survive deterministically into tar.gz archive
+        for font_name in ("jetbrains-mono-latin.woff2", "lexend-latin.woff2"):
+            src_bytes = (self.source_dir / "fonts" / font_name).read_bytes()
+            self.assertEqual((dest_a / "project" / "fonts" / font_name).read_bytes(), src_bytes)
+        self.assertTrue((dest_a / "project" / "maa-webui.css").is_file())
+
+        packager = self.repo_root / "packaging" / "package-project-archive.py"
+        tar_a = self.sandbox_path / "project_a.tar.gz"
+        tar_b = self.sandbox_path / "project_b.tar.gz"
+        pkg_a = self.run_python([str(packager), "--src", str(dest_a / "project"), "--out", str(tar_a)])
+        pkg_b = self.run_python([str(packager), "--src", str(dest_b / "project"), "--out", str(tar_b)])
+        self.assertEqual(pkg_a.returncode, 0, f"package-project-archive A failed: {pkg_a.stderr}")
+        self.assertEqual(pkg_b.returncode, 0, f"package-project-archive B failed: {pkg_b.stderr}")
+        self.assertEqual(tar_a.read_bytes(), tar_b.read_bytes(), "Deterministic tar.gz archive mismatch")
+
     test_workload_09_wl01_deterministic_release_packaging_lifecycle.feature = 12
 
     # ------------------------------------------------------------------------

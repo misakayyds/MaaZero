@@ -4,8 +4,10 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -13,26 +15,36 @@ import (
 	"time"
 )
 
-func buildCleanCheckoutProjectTarball(t *testing.T) string {
+type projectAllowlistDoc struct {
+	Schema int      `json:"schema"`
+	Files  []string `json:"files"`
+}
+
+func loadProjectAllowlist(t *testing.T) []string {
+	t.Helper()
+	allowlistPath := filepath.Join("..", "..", "..", "packaging", "project", "project-files.json")
+	raw, err := os.ReadFile(allowlistPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", allowlistPath, err)
+	}
+	var doc projectAllowlistDoc
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("Unmarshal(%s): %v", allowlistPath, err)
+	}
+	if doc.Schema != 1 || len(doc.Files) == 0 {
+		t.Fatalf("invalid project-files.json: schema=%d count=%d", doc.Schema, len(doc.Files))
+	}
+	files := append([]string(nil), doc.Files...)
+	sort.Strings(files)
+	return files
+}
+
+func buildCleanCheckoutProjectTarball(t *testing.T) (string, []string) {
 	t.Helper()
 	sourceDir := filepath.Join("..", "..", "..", "packaging", "project", "source")
-	entries, err := os.ReadDir(sourceDir)
-	if err != nil {
-		t.Fatalf("ReadDir(%s): %v", sourceDir, err)
-	}
-	var names []string
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		ext := strings.ToLower(filepath.Ext(entry.Name()))
-		if allowedProjectExtensions[ext] {
-			names = append(names, entry.Name())
-		}
-	}
-	sort.Strings(names)
+	names := loadProjectAllowlist(t)
 
-	outPath := filepath.Join(t.TempDir(), "maa-phone-project-0.1.0-preview.tar.gz")
+	outPath := filepath.Join(t.TempDir(), "maa-phone-project-test.tar.gz")
 	outFile, err := os.Create(outPath)
 	if err != nil {
 		t.Fatalf("Create temp tarball: %v", err)
@@ -45,13 +57,14 @@ func buildCleanCheckoutProjectTarball(t *testing.T) string {
 	tw := tar.NewWriter(gzw)
 
 	for _, name := range names {
-		raw, err := os.ReadFile(filepath.Join(sourceDir, name))
+		raw, err := os.ReadFile(filepath.Join(sourceDir, filepath.FromSlash(name)))
 		if err != nil {
 			t.Fatalf("ReadFile(%s): %v", name, err)
 		}
 		if name == "maa-webui.py" {
-			raw = bytes.Replace(raw, []byte(`HOST = "0.0.0.0"`), []byte(`HOST = "127.0.0.1"`), 1)
-			raw = bytes.Replace(raw, []byte("PORT = 8080"), []byte("PORT = 8089"), 1)
+			raw = bytes.Replace(raw, []byte(`server = WEB_SERVER_CLASS(("0.0.0.0", PORT), Handler)`), []byte(`server = WEB_SERVER_CLASS(("127.0.0.1", PORT), Handler)`), 1)
+			raw = bytes.Replace(raw, []byte("PORT = 8088"), []byte("PORT = 8089"), 1)
+			raw = bytes.Replace(raw, []byte("http://0.0.0.0:{PORT}"), []byte("http://127.0.0.1:{PORT}"), 1)
 		}
 		mode := int64(0o644)
 		if strings.HasSuffix(strings.ToLower(name), ".sh") {
@@ -82,22 +95,13 @@ func buildCleanCheckoutProjectTarball(t *testing.T) string {
 	if err := gzw.Close(); err != nil {
 		t.Fatalf("gzip Close: %v", err)
 	}
-	return outPath
+	return outPath, names
 }
 
 func TestProjectTarballFlawlessAndAdversarialMutations(t *testing.T) {
-	tarballPath := filepath.Join("..", "..", "..", "dist", "maa-phone-project-0.1.1.tar.gz")
-	if _, err := os.Stat(tarballPath); os.IsNotExist(err) {
-		fallbackPath := filepath.Join("..", "..", "..", "dist", "maa-phone-project-0.1.0.tar.gz")
-		previewPath := filepath.Join("..", "..", "..", "dist", "maa-phone-project-0.1.0-preview.tar.gz")
-		if _, err1 := os.Stat(fallbackPath); err1 == nil {
-			tarballPath = fallbackPath
-		} else if _, err2 := os.Stat(previewPath); err2 == nil {
-			tarballPath = previewPath
-		} else {
-			tarballPath = buildCleanCheckoutProjectTarball(t)
-		}
-	}
+	tarballPath, allowlist := buildCleanCheckoutProjectTarball(t)
+	sourceDir := filepath.Join("..", "..", "..", "packaging", "project", "source")
+
 	f, err := os.Open(tarballPath)
 	if err != nil {
 		t.Fatalf("Open project tarball: %v", err)
@@ -127,12 +131,23 @@ func TestProjectTarballFlawlessAndAdversarialMutations(t *testing.T) {
 
 		memberCount++
 
-		// 1. Invariant: flatness (0 directories, 0 subdirectories)
+		// 1. Invariant: regular files only; flat or single-level allowlisted asset dir (fonts/*.woff2)
 		if header.Typeflag != tar.TypeReg {
 			t.Errorf("Member %q has non-regular typeflag %d", header.Name, header.Typeflag)
 		}
-		if strings.Contains(header.Name, "/") || strings.Contains(header.Name, "\\") {
-			t.Errorf("Member %q is not flat (contains path separator)", header.Name)
+		if strings.Contains(header.Name, "\\") {
+			t.Errorf("Member %q contains backslash path separator", header.Name)
+		}
+		ext := strings.ToLower(path.Ext(header.Name))
+		if strings.Contains(header.Name, "/") {
+			parts := strings.Split(header.Name, "/")
+			if len(parts) != 2 {
+				t.Errorf("Member %q exceeds allowed 1-level asset depth", header.Name)
+			} else if allowedExts, ok := allowedProjectAssetDirs[parts[0]]; !ok || !allowedExts[ext] {
+				t.Errorf("Member %q is not in an allowlisted asset directory", header.Name)
+			}
+		} else if !allowedProjectExtensions[ext] {
+			t.Errorf("Member %q has non-allowlisted extension %q", header.Name, ext)
 		}
 
 		// 2. Invariant: deterministic mtime (978307200)
@@ -146,14 +161,11 @@ func TestProjectTarballFlawlessAndAdversarialMutations(t *testing.T) {
 				header.Name, header.Uid, header.Gid, header.Uname, header.Gname)
 		}
 
-		// 4. Invariant: allowlisted extensions
-		ext := strings.ToLower(filepath.Ext(header.Name))
-		if !allowedProjectExtensions[ext] {
-			t.Errorf("Member %q has non-allowlisted extension %q", header.Name, ext)
-		}
-
 		// Extract to tempDir
-		destPath := filepath.Join(tempDir, header.Name)
+		destPath := filepath.Join(tempDir, filepath.FromSlash(header.Name))
+		if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", filepath.Dir(destPath), err)
+		}
 		outFile, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(header.Mode))
 		if err != nil {
 			t.Fatalf("Create extracted file %s: %v", destPath, err)
@@ -163,10 +175,25 @@ func TestProjectTarballFlawlessAndAdversarialMutations(t *testing.T) {
 			t.Fatalf("Extract file %s: %v", destPath, err)
 		}
 		outFile.Close()
+
+		// 4. Invariant: binary .woff2 fonts must survive archive round-trip byte-for-byte
+		if ext == ".woff2" {
+			gotBytes, err := os.ReadFile(destPath)
+			if err != nil {
+				t.Fatalf("ReadFile(%s): %v", destPath, err)
+			}
+			wantBytes, err := os.ReadFile(filepath.Join(sourceDir, filepath.FromSlash(header.Name)))
+			if err != nil {
+				t.Fatalf("ReadFile source(%s): %v", header.Name, err)
+			}
+			if !bytes.Equal(gotBytes, wantBytes) {
+				t.Fatalf("Binary asset %s mutated during archive round-trip", header.Name)
+			}
+		}
 	}
 
-	if memberCount != 29 {
-		t.Fatalf("Tarball member count = %d, want exactly 29", memberCount)
+	if memberCount != len(allowlist) {
+		t.Fatalf("Tarball member count = %d, want %d", memberCount, len(allowlist))
 	}
 
 	// Step 1: ScanProjectDir on clean unpacked archive must pass with 100% acceptance
@@ -185,6 +212,63 @@ func TestProjectTarballFlawlessAndAdversarialMutations(t *testing.T) {
 		err := ScanProjectDir(tempDir)
 		if err == nil || !strings.Contains(err.Error(), "must be flat") {
 			t.Fatalf("ScanProjectDir on directory added: err=%v, want 'must be flat'", err)
+		}
+	})
+
+	t.Run("Mutation_BadFileInFonts", func(t *testing.T) {
+		badFile := filepath.Join(tempDir, "fonts", "evil.sh")
+		if err := os.WriteFile(badFile, []byte("#!/bin/sh\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove(badFile)
+
+		err := ScanProjectDir(tempDir)
+		if err == nil || !strings.Contains(err.Error(), "not an allowlisted asset file") {
+			t.Fatalf("ScanProjectDir on non-woff2 in fonts/: err=%v", err)
+		}
+	})
+
+	t.Run("Mutation_NestedDirInFonts", func(t *testing.T) {
+		nestedDir := filepath.Join(tempDir, "fonts", "nested")
+		if err := os.Mkdir(nestedDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		defer os.RemoveAll(nestedDir)
+
+		err := ScanProjectDir(tempDir)
+		if err == nil || !strings.Contains(err.Error(), "must be single-level") {
+			t.Fatalf("ScanProjectDir on nested dir in fonts/: err=%v", err)
+		}
+	})
+
+	t.Run("Mutation_CorruptWoff2Header", func(t *testing.T) {
+		badFont := filepath.Join(tempDir, "fonts", "bad.woff2")
+		if err := os.WriteFile(badFont, []byte("BAD_HEADER_BYTES"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove(badFont)
+
+		err := ScanProjectDir(tempDir)
+		if err == nil || !strings.Contains(err.Error(), "invalid woff2 header") {
+			t.Fatalf("ScanProjectDir on invalid woff2 header: err=%v", err)
+		}
+	})
+
+	t.Run("Mutation_CRByteInCss", func(t *testing.T) {
+		target := filepath.Join(tempDir, "maa-webui.css")
+		orig, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		corrupted := append([]byte("/* cr */\r\n"), orig...)
+		if err := os.WriteFile(target, corrupted, 0644); err != nil {
+			t.Fatal(err)
+		}
+		defer os.WriteFile(target, orig, 0644)
+
+		err = ScanProjectDir(tempDir)
+		if err == nil || !strings.Contains(err.Error(), "contains CR bytes") {
+			t.Fatalf("ScanProjectDir on CSS CR byte corruption: err=%v, want 'contains CR bytes'", err)
 		}
 	})
 

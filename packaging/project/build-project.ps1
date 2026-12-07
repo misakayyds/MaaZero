@@ -1,22 +1,22 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    生成可分发的 maa-phone-project 组件（扁平目录 + VERSION + inventory.json + project.sha256）。
+    生成可分发的 maa-phone-project 组件（脚本目录 + VERSION + inventory.json + project.sha256）。
 .DESCRIPTION
     默认只读 packaging/project/source（内置待审查脚本快照，亦可通过 -Source 指定），输出到 -Out：
 
-      -Out/project/*        扁平项目脚本；唯一允许的内容改写是 WebUI 绑定/端口
+      -Out/project/*        白名单项目脚本与受控静态资产（fonts/*.woff2）；唯一允许的内容改写是 WebUI 绑定/端口
       -Out/VERSION          组件版本
       -Out/inventory.json   确定性清单：源校验和、打包校验和、改写记录、排除记录
       -Out/project.sha256   整包内容摘要（按 name\0sha256 规范串计算）
 
     规则：
-      * 只收 .py/.sh/.js/.json，且必须位于源目录顶层（flat）；
+      * 顶层只收 .py/.sh/.js/.json/.css，子目录仅白名单放行单层 fonts/*.woff2 离线字体资产；
       * 必需文件：maa-run.sh、maa-auto-update.sh、maa-webui.py；
       * 凭证（tg.txt、*.key、*.pem 等）出现即失败，绝不静默排除；
       * 设备专用脚本（start_webui.sh、ssh/wifi/charge/HAL/screen、adb_tcp、start_debian）、
         备份、日志、__pycache__、非白名单扩展名一律排除并记入 inventory；
-      * 行尾统一 LF：CRLF 归一化并记录，孤立 CR 直接失败；
+      * 文本文件行尾统一 LF：CRLF 归一化并记录，孤立 CR 直接失败；二进制字体（.woff2）校验 wOF2 魔数并逐字节原样保留；
       * maa-webui.py 必须命中固定锚点，命中次数不为 1 即失败；
       * 不联网、不部署、不写时间戳，因此相同输入得到相同输出。
 
@@ -41,7 +41,11 @@ trap {
 
 $script:Latin1 = [System.Text.Encoding]::GetEncoding(28591)
 $script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$script:AllowedExtensions = @('.py', '.sh', '.js', '.json')
+$script:AllowedExtensions = @('.py', '.sh', '.js', '.json', '.css')
+$script:AllowedAssetDirs = @{
+    'fonts' = @('.woff2')
+}
+$script:BinaryExtensions = @('.woff2')
 $script:RequiredFiles = @('maa-run.sh', 'maa-auto-update.sh', 'maa-webui.py')
 $script:MaxFileBytes = 4MB
 $script:MaxTotalBytes = 64MB
@@ -146,6 +150,11 @@ function Test-AnyPattern {
     return $false
 }
 
+function Test-Woff2Magic {
+    param([byte[]]$Bytes)
+    return ($null -ne $Bytes -and $Bytes.Length -ge 4 -and $Bytes[0] -eq 0x77 -and $Bytes[1] -eq 0x4F -and $Bytes[2] -eq 0x46 -and $Bytes[3] -eq 0x32)
+}
+
 function Write-LfFile {
     param([string]$Path, [string]$Content)
     [System.IO.File]::WriteAllText($Path, $Content, $script:Utf8NoBom)
@@ -188,18 +197,43 @@ if ($allowlist.Count -eq 0) { throw '项目文件名单不能为空' }
 $allowlistedNames = @{}
 foreach ($listedName in $allowlist) {
     if ($listedName -isnot [string] -or [string]::IsNullOrWhiteSpace($listedName)) { throw '项目文件名单包含非空字符串以外的条目' }
-    if ($listedName -notmatch $script:NamePattern -or $listedName.Contains('/') -or $listedName.Contains('\') -or $listedName -eq '.' -or $listedName -eq '..') {
+    if ($listedName.Contains('\') -or $listedName -eq '.' -or $listedName -eq '..') {
+        throw "项目文件名单包含不安全路径: $listedName"
+    }
+    $parts = $listedName.Split('/')
+    if ($parts.Count -eq 1) {
+        $baseName = $parts[0]
+        if ($baseName -notmatch $script:NamePattern -or $baseName -eq '.' -or $baseName -eq '..') {
+            throw "项目文件名单包含不安全路径: $listedName"
+        }
+        if (Test-AnyPattern -Name $baseName -Patterns $script:CredentialPatterns) { throw "项目文件名单禁止凭证文件: $listedName" }
+        if ($script:DeviceHelpers -contains $baseName -or $script:DeviceMutations -contains $baseName -or $script:ExcludedSourceFiles -contains $baseName) {
+            throw "项目文件名单禁止设备危险或排除脚本: $listedName"
+        }
+        if ($script:AllowedExtensions -notcontains ([System.IO.Path]::GetExtension($baseName).ToLowerInvariant())) {
+            throw "项目文件名单包含不支持的扩展名: $listedName"
+        }
+    }
+    elseif ($parts.Count -eq 2) {
+        $assetDir = $parts[0]
+        $assetFile = $parts[1]
+        if (-not $script:AllowedAssetDirs.ContainsKey($assetDir) -or $assetFile -notmatch $script:NamePattern -or $assetFile -eq '.' -or $assetFile -eq '..') {
+            throw "项目文件名单包含不安全路径: $listedName"
+        }
+        if (Test-AnyPattern -Name $assetFile -Patterns $script:CredentialPatterns) { throw "项目文件名单禁止凭证文件: $listedName" }
+        if ($script:DeviceHelpers -contains $assetFile -or $script:DeviceMutations -contains $assetFile -or $script:ExcludedSourceFiles -contains $assetFile) {
+            throw "项目文件名单禁止设备危险或排除脚本: $listedName"
+        }
+        $assetExt = [System.IO.Path]::GetExtension($assetFile).ToLowerInvariant()
+        if ($script:AllowedAssetDirs[$assetDir] -notcontains $assetExt) {
+            throw "项目文件名单包含不支持的扩展名: $listedName"
+        }
+    }
+    else {
         throw "项目文件名单包含不安全路径: $listedName"
     }
     if ($allowlistedNames.ContainsKey($listedName)) { throw "项目文件名单包含重复条目: $listedName" }
     $allowlistedNames[$listedName] = $true
-    if (Test-AnyPattern -Name $listedName -Patterns $script:CredentialPatterns) { throw "项目文件名单禁止凭证文件: $listedName" }
-    if ($script:DeviceHelpers -contains $listedName -or $script:DeviceMutations -contains $listedName -or $script:ExcludedSourceFiles -contains $listedName) {
-        throw "项目文件名单禁止设备危险或排除脚本: $listedName"
-    }
-    if ($script:AllowedExtensions -notcontains ([System.IO.Path]::GetExtension($listedName).ToLowerInvariant())) {
-        throw "项目文件名单包含不支持的扩展名: $listedName"
-    }
 }
 foreach ($required in $script:RequiredFiles) {
     if (-not $allowlistedNames.ContainsKey($required)) { throw "项目文件名单缺少必需文件: $required" }
@@ -227,7 +261,38 @@ foreach ($item in (Sort-ByNameOrdinal -Items @(Get-ChildItem -LiteralPath $sourc
             $excluded.Add(@{ Name = $item.Name; Reason = 'directory' })
             continue
         }
-        throw "源目录必须保持扁平，发现子目录: $($item.Name)"
+        if ($script:AllowedAssetDirs.ContainsKey($item.Name)) {
+            $dirName = $item.Name
+            $allowedDirExts = $script:AllowedAssetDirs[$dirName]
+            foreach ($child in (Sort-ByNameOrdinal -Items @(Get-ChildItem -LiteralPath $item.FullName -Force))) {
+                $childName = $child.Name
+                $relName = "$dirName/$childName"
+                if (($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw "源文件包含 reparse/link，拒绝打包: $relName" }
+                if ($child.PSIsContainer) { throw "静态资产目录必须保持单层，发现嵌套子目录: $relName" }
+                if (-not ($childName -match $script:NamePattern)) { throw "文件名不安全，拒绝打包: $relName" }
+                if (Test-AnyPattern -Name $childName -Patterns $script:CredentialPatterns) {
+                    throw "疑似凭证文件，禁止打包（请从权威源移除）: $relName"
+                }
+                if (Test-AnyPattern -Name $childName -Patterns $script:ArtifactPatterns) {
+                    $excluded.Add(@{ Name = $relName; Reason = 'artifact' })
+                    continue
+                }
+                $childExt = [System.IO.Path]::GetExtension($childName).ToLowerInvariant()
+                if ($allowedDirExts -notcontains $childExt) {
+                    throw "静态资产目录包含不支持的扩展名: $relName"
+                }
+                if (-not $allowlistedNames.ContainsKey($relName)) { throw "源文件未列入项目文件名单: $relName" }
+                $bytes = [System.IO.File]::ReadAllBytes($child.FullName)
+                if ($bytes.Length -eq 0) { throw "项目文件为空: $relName" }
+                if ($bytes.Length -gt $script:MaxFileBytes) { throw "项目文件过大($($bytes.Length) 字节): $relName" }
+                $totalBytes += $bytes.Length
+                if ($totalBytes -gt $script:MaxTotalBytes) { throw '项目总大小超出上限' }
+                $entries.Add(@{ Name = $relName; Bytes = $bytes; IsBinary = ($script:BinaryExtensions -contains $childExt) })
+                if ($entries.Count -gt $script:MaxFiles) { throw '项目文件数量超出上限' }
+            }
+            continue
+        }
+        throw "源目录必须保持扁平（仅允许 fonts/ 静态资产子目录），发现子目录: $($item.Name)"
     }
     $name = $item.Name
     if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw "源文件包含 reparse/link，拒绝打包: $name" }
@@ -261,7 +326,7 @@ foreach ($item in (Sort-ByNameOrdinal -Items @(Get-ChildItem -LiteralPath $sourc
     if ($bytes.Length -gt $script:MaxFileBytes) { throw "项目文件过大($($bytes.Length) 字节): $name" }
     $totalBytes += $bytes.Length
     if ($totalBytes -gt $script:MaxTotalBytes) { throw '项目总大小超出上限' }
-    $entries.Add(@{ Name = $name; Bytes = $bytes })
+    $entries.Add(@{ Name = $name; Bytes = $bytes; IsBinary = $false })
     if ($entries.Count -gt $script:MaxFiles) { throw '项目文件数量超出上限' }
 }
 
@@ -278,29 +343,38 @@ $appliedTransforms = New-Object System.Collections.Generic.List[object]
 foreach ($entry in $entries) {
     $name = $entry.Name
     $sourceSha = Get-Sha256Hex -Bytes $entry.Bytes
-    $text = $script:Latin1.GetString($entry.Bytes)
     $transforms = New-Object System.Collections.Generic.List[string]
-    if ($text.Contains("`r`n")) {
-        $text = $text.Replace("`r`n", "`n")
-        $transforms.Add('normalize-lf')
-    }
-    if ($text.Contains("`r")) { throw "文件含孤立 CR 字节: $name" }
-    foreach ($transform in $script:RequiredTransforms) {
-        if ($transform.File -ne $name) { continue }
-        $count = Get-Occurrences -Text $text -Needle $transform.From
-        if ($count -ne 1) {
-            throw "WebUI 锚点不匹配，拒绝猜测上游改动: $($transform.Id) 期望 1 次，实际 $count 次（anchor: $($transform.From)）"
+    if ($entry.IsBinary) {
+        $ext = [System.IO.Path]::GetExtension($name).ToLowerInvariant()
+        if ($ext -eq '.woff2' -and -not (Test-Woff2Magic -Bytes $entry.Bytes)) {
+            throw "二进制字体文件魔数无效（期望 wOF2）: $name"
         }
-        $text = $text.Replace($transform.From, $transform.To)
-        $transforms.Add($transform.Id)
-        $appliedTransforms.Add(@{ Id = $transform.Id; File = $name; From = $transform.From; To = $transform.To })
+        $packedBytes = $entry.Bytes
     }
-    if ($name -eq 'maa-webui.py') {
-        if ($text.Contains('0.0.0.0')) { throw '改写后的 maa-webui.py 仍含 0.0.0.0' }
-        if ((Get-Occurrences -Text $text -Needle 'PORT = 8089') -ne 1) { throw '改写后的 maa-webui.py 必须恰好声明一次 PORT = 8089' }
-        if ((Get-Occurrences -Text $text -Needle 'server = WEB_SERVER_CLASS(("127.0.0.1", PORT), Handler)') -ne 1) { throw '改写后的 maa-webui.py 必须恰好绑定一次回环地址' }
+    else {
+        $text = $script:Latin1.GetString($entry.Bytes)
+        if ($text.Contains("`r`n")) {
+            $text = $text.Replace("`r`n", "`n")
+            $transforms.Add('normalize-lf')
+        }
+        if ($text.Contains("`r")) { throw "文件含孤立 CR 字节: $name" }
+        foreach ($transform in $script:RequiredTransforms) {
+            if ($transform.File -ne $name) { continue }
+            $count = Get-Occurrences -Text $text -Needle $transform.From
+            if ($count -ne 1) {
+                throw "WebUI 锚点不匹配，拒绝猜测上游改动: $($transform.Id) 期望 1 次，实际 $count 次（anchor: $($transform.From)）"
+            }
+            $text = $text.Replace($transform.From, $transform.To)
+            $transforms.Add($transform.Id)
+            $appliedTransforms.Add(@{ Id = $transform.Id; File = $name; From = $transform.From; To = $transform.To })
+        }
+        if ($name -eq 'maa-webui.py') {
+            if ($text.Contains('0.0.0.0')) { throw '改写后的 maa-webui.py 仍含 0.0.0.0' }
+            if ((Get-Occurrences -Text $text -Needle 'PORT = 8089') -ne 1) { throw '改写后的 maa-webui.py 必须恰好声明一次 PORT = 8089' }
+            if ((Get-Occurrences -Text $text -Needle 'server = WEB_SERVER_CLASS(("127.0.0.1", PORT), Handler)') -ne 1) { throw '改写后的 maa-webui.py 必须恰好绑定一次回环地址' }
+        }
+        $packedBytes = $script:Latin1.GetBytes($text)
     }
-    $packedBytes = $script:Latin1.GetBytes($text)
     $files.Add(@{
             Name         = $name
             Size         = $packedBytes.Length
@@ -322,7 +396,11 @@ if (-not $Check) {
     $projectOut = Join-Path $outPath 'project'
     New-Item -ItemType Directory -Force -Path $projectOut | Out-Null
     foreach ($file in $files) {
-        $dest = Join-Path $projectOut $file.Name
+        $dest = Join-Path $projectOut ($file.Name.Replace('/', $separator))
+        $destParent = Split-Path -Parent $dest
+        if (-not (Test-Path -LiteralPath $destParent)) {
+            New-Item -ItemType Directory -Force -Path $destParent | Out-Null
+        }
         [System.IO.File]::WriteAllBytes($dest, $file.Bytes)
         [System.IO.File]::SetLastWriteTimeUtc($dest, (New-Object datetime(2001, 1, 1, 0, 0, 0, ([System.DateTimeKind]::Utc))))
     }

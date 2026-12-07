@@ -177,18 +177,20 @@ ACTIVE_REMOTE_TMP=""
 ACTIVE_PM_SID=""
 
 cleanup_artifacts() {
-    if [[ -n "$TMP_META" ]]; then
-        rm -f "$TMP_META" "$TMP_META.headers" "$TMP_META.url" "$TMP_META.normalized" || true
+    if [[ -n "${TMP_META:-}" ]]; then
+        rm -f -- "$TMP_META" "${TMP_META}.headers" "${TMP_META}.url" "${TMP_META}.normalized" 2>/dev/null || true
     fi
-    if [[ -n "$ACTIVE_UNPACK_DIR" ]]; then
-        rm -rf "$ACTIVE_UNPACK_DIR" || true
+    if [[ -n "${ACTIVE_UNPACK_DIR:-}" ]]; then
+        rm -rf -- "$ACTIVE_UNPACK_DIR" 2>/dev/null || true
     fi
-    rm -f "$ARCHIVE_FILE.part" || true
-    if [[ -n "$ACTIVE_PM_SID" ]]; then
+    if [[ -n "${ARCHIVE_FILE:-}" ]]; then
+        rm -f -- "${ARCHIVE_FILE}.part" 2>/dev/null || true
+    fi
+    if [[ -n "${ACTIVE_PM_SID:-}" ]]; then
         timeout --foreground 10s adb -s "$ADB_ADDR" shell pm install-abandon "$ACTIVE_PM_SID" >/dev/null 2>&1 || true
         ACTIVE_PM_SID=""
     fi
-    if [[ -n "$ACTIVE_REMOTE_TMP" ]]; then
+    if [[ -n "${ACTIVE_REMOTE_TMP:-}" ]]; then
         timeout --foreground 10s adb -s "$ADB_ADDR" shell rm -rf "$ACTIVE_REMOTE_TMP" >/dev/null 2>&1 || true
         ACTIVE_REMOTE_TMP=""
     fi
@@ -715,6 +717,10 @@ PY
 }
 
 main() {
+    find "$LOG_DIR" -maxdepth 1 -name "arknights-apk-update-*.log" -mtime +30 -delete 2>/dev/null || true
+    find "$CACHE_DIR" -maxdepth 1 -name "$(basename "$ARCHIVE_FILE")" -mtime +3 -delete 2>/dev/null || true
+    find "$CACHE_DIR" -maxdepth 1 -name "arknights-*-latest.pkg*" -mtime +3 -delete 2>/dev/null || true
+
     ensure_adb || return 1
 
     local dumpsys_text inst_summary

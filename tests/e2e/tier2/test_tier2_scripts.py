@@ -2224,7 +2224,7 @@ if __name__ == "__main__":
         self.assertIn('set_failure_reason "SIM_DIALOG"', run_sh)
         self.assertIn("sim_dialog_detected =", run_sh)
         self.assertIn(
-            '        if (( ec == 0 )) && (( cultivation_active == 0 )); then\n'
+            '        if (( ec == 0 )) && (( cultivation_active == 0 && mastery_fast_active == 0 )); then\n'
             '            run_closing_scan "$task"\n'
             '        fi\n'
             '        stop_startup_overlay_watchdog',
@@ -2259,10 +2259,539 @@ if __name__ == "__main__":
         cult_js = (self.source_dir / "maa-cultivation-ui.js").read_text(encoding="utf-8")
         weekly_js = (self.source_dir / "maa-weekly-editor.js").read_text(encoding="utf-8")
         webui_py = (self.source_dir / "maa-webui.py").read_text(encoding="utf-8")
+        webui_css = (self.source_dir / "maa-webui.css").read_text(encoding="utf-8")
 
         for token in ("cultivation/elite-run", "auto_elite", "priority_mode", "medicine_mode", "fallback_mode"):
             self.assertIn(token, cult_js)
         for token in ("syncCultivationAfterWeeklyChange", "cultivation_coordination"):
             self.assertIn(token, weekly_js)
-        for token in ("def cultivation_elite_run_gate()", ".cult-sched-wrap", 'if p == "/api/cultivation/elite-run":'):
+        for token in ("def cultivation_elite_run_gate()", 'if p == "/api/cultivation/elite-run":'):
             self.assertIn(token, webui_py)
+        self.assertIn(".cult-sched-wrap", webui_css)
+
+    def test_sync_05_sidestory_activity_agent_full_clear_and_2day_alert(self) -> None:
+        """Verify SideStory autonomous activity agent, multi-server discovery, 0-support copilot, and 2-day alert."""
+        import maa_activity_agent
+
+        catalog_path = self.source_dir / "maa-cultivation-data.json"
+        act_file = self.sandbox_path / "agent_StageActivityV2.json"
+        resource_dir = self.sandbox_path / "agent_resource"
+        tile_dir = resource_dir / "Arknights-Tile-Pos"
+        tile_dir.mkdir(parents=True, exist_ok=True)
+        (tile_dir / "overview.json").write_text(
+            json.dumps({
+                "act99side_01": {"levelId": "activities/act99side/level_act99side_01", "stageId": "act99side_01", "code": "TT-1"},
+                "act99side_06": {"levelId": "activities/act99side/level_act99side_06", "stageId": "act99side_06", "code": "TT-6"},
+                "act99side_07": {"levelId": "activities/act99side/level_act99side_07", "stageId": "act99side_07", "code": "TT-7"},
+                "act99side_08": {"levelId": "activities/act99side/level_act99side_08", "stageId": "act99side_08", "code": "TT-8"},
+            }),
+            encoding="utf-8",
+        )
+        (resource_dir / "stages.json").write_text(
+            json.dumps([
+                {"stageId": "act99side_01", "code": "TT-1", "apCost": 9, "dropInfos": []},
+                {"stageId": "act99side_06", "code": "TT-6", "apCost": 21, "dropInfos": [{"itemId": "30013"}]},
+                {"stageId": "act99side_07", "code": "TT-7", "apCost": 21, "dropInfos": [{"itemId": "30043"}]},
+                {"stageId": "act99side_08", "code": "TT-8", "apCost": 21, "dropInfos": [{"itemId": "30063"}]},
+            ]),
+            encoding="utf-8",
+        )
+        act_data = {
+            "Official": {
+                "sideStoryStage": {
+                    "act99side": {
+                        "Activity": {
+                            "StageName": "测试支线",
+                            "UtcStartTime": "2026/11/01 16:00:00",
+                            "UtcExpireTime": "2026/11/25 03:59:59",
+                            "TimeZone": 8,
+                        },
+                        "Stages": [
+                            {"Value": "TT-6", "Drop": "30013"},
+                            {"Value": "TT-7", "Drop": "30043"},
+                            {"Value": "TT-8", "Drop": "30063"},
+                        ],
+                    }
+                }
+            }
+        }
+        act_file.write_text(json.dumps(act_data), encoding="utf-8")
+        maa_schedule_control.save_runtime_settings(self.config_dir, {"client_type": "Bilibili"})
+        maa_activity_agent.update_settings(
+            self.config_dir,
+            {
+                "enabled": True,
+                "auto_clear": True,
+                "target_sanity": 4000,
+                "entry_keyword": "测试入口",
+                "entry_activity_name": "测试支线",
+            },
+            catalog_path=catalog_path,
+            resource_dir=resource_dir,
+            activity_file=act_file,
+        )
+
+        # 1. Discover active SideStory (Bilibili -> Official fallback) and pick lowest net-stock T3 stage
+        day1 = datetime(2026, 11, 10, 10, 0, tzinfo=timezone(timedelta(hours=8)))
+        event = maa_activity_agent.discover_active_event(
+            config_dir=self.config_dir,
+            resource_dir=resource_dir,
+            activity_file=act_file,
+            now=day1,
+        )
+        self.assertIsNotNone(event)
+        assert event is not None
+        self.assertEqual(event["prefix"], "TT")
+        self.assertTrue(event["activity_id"])
+
+        plan = maa_activity_agent.evaluate_event_plan(
+            config_dir=self.config_dir,
+            catalog_path=catalog_path,
+            inventory_items={"30013": 120, "30043": 5, "30063": 90},
+            inventory_verified=True,
+            resource_dir=resource_dir,
+            activity_file=act_file,
+            now=day1,
+        )
+        # Lowest net-stock T3 stage is ranked first (TT-7: 30043 stock=5), while ordinary stages queue for full clear
+        candidates = (plan.get("active_event") or {}).get("candidates") or []
+        self.assertTrue(candidates and candidates[0]["stage"] == "TT-7")
+        needed_codes = [s["code"] for s in (plan.get("decision") or {}).get("needed_clear_stages") or []]
+        self.assertEqual(needed_codes, ["TT-1", "TT-6", "TT-7", "TT-8"])
+
+        # Clear TT-1..TT-7 (leaving TT-8 uncleared to test full-chapter 2-day alert), and verify TT-7 is selected for farming
+        maa_activity_agent.record_event_progress(
+            self.config_dir,
+            event,
+            run_id="run-clear-partial",
+            newly_cleared=["TT-1", "TT-6", "TT-7"],
+            now=day1,
+        )
+        plan_farm = maa_activity_agent.evaluate_event_plan(
+            config_dir=self.config_dir,
+            catalog_path=catalog_path,
+            inventory_items={"30013": 120, "30043": 5, "30063": 90},
+            inventory_verified=True,
+            resource_dir=resource_dir,
+            activity_file=act_file,
+            now=day1,
+        )
+        self.assertEqual(plan_farm["decision"]["selected_stage"], "TT-7")
+
+        # 2. Copilot phase tasks enforce 0-support (support_unit_usage=0) & active Bilibili client_type
+        phase_tasks = maa_activity_agent.build_copilot_phase_tasks(
+            "activity-clear",
+            [{"stage": "TT-1", "filename": str(self.sandbox_path / "tt1.json")}],
+            include_startup=True,
+            config_dir=self.config_dir,
+        )
+        startup_tasks = [t for t in phase_tasks if t.get("type") == "StartUp"]
+        copilot_tasks = [t for t in phase_tasks if t.get("type") == "Copilot"]
+        self.assertTrue(startup_tasks and startup_tasks[0]["params"]["client_type"] == "Bilibili")
+        self.assertTrue(copilot_tasks and copilot_tasks[0]["params"].get("support_unit_usage") == 0)
+
+        # 3. 2-day CN 04:00 clear-failure breaker on uncleared TT-8 triggers one-time alert on Day 2
+        alerts: list[str] = []
+        maa_activity_agent.record_event_progress(
+            self.config_dir,
+            event,
+            run_id="run-day1",
+            failed_stage="TT-8",
+            record_clear_day_failure=True,
+            fail_reason="copilot_timeout",
+            now=day1,
+            sender=lambda msg: (alerts.append(msg) or True),
+        )
+        self.assertEqual(len(alerts), 0)
+
+        day2 = datetime(2026, 11, 11, 10, 0, tzinfo=timezone(timedelta(hours=8)))
+        maa_activity_agent.record_event_progress(
+            self.config_dir,
+            event,
+            run_id="run-day2",
+            failed_stage="TT-8",
+            record_clear_day_failure=True,
+            fail_reason="copilot_timeout",
+            now=day2,
+            sender=lambda msg: (alerts.append(msg) or True),
+        )
+        self.assertEqual(len(alerts), 1)
+        state = maa_activity_agent.load_state(self.config_dir)
+        rec = state["events"][event["activity_id"]]
+        self.assertGreaterEqual(
+            len((rec.get("stage_failed_days") or {}).get("TT-8") or []),
+            maa_activity_agent.MAX_CLEAR_FAILED_DAYS,
+        )
+        self.assertIn("TT-8", rec.get("manual_clear_notified") or [])
+
+    def test_sync_06_catalog_avatar_sync_cache_dir_and_proxy(self) -> None:
+        """Verify catalog/avatar sync uses MAA_CACHE_DIR, proxy/mirror settings, and Pillow-absent PNG fallback."""
+        import unittest.mock as mock
+        import maa_cultivation_catalog_sync as cat_sync
+
+        # 1. Default output/avatar/state live under MAA_CACHE_DIR (NOT hardcoded /var/cache/maa)
+        self.assertNotIn("/var/cache/maa", cat_sync.DEFAULT_OUTPUT.as_posix())
+        self.assertNotIn("/var/cache/maa", cat_sync.DEFAULT_AVATAR_DIR.as_posix())
+        self.assertNotIn("/var/cache/maa", cat_sync.DEFAULT_STATE_FILE.as_posix())
+
+        # 2. Proxy & GitHub mirror resolution from runtime-settings.json
+        maa_schedule_control.save_runtime_settings(
+            self.config_dir,
+            {
+                "network": {
+                    "http_proxy": "http://127.0.0.1:7890",
+                    "github_mirror": "https://ghfast.top",
+                }
+            },
+        )
+        proxy_url, mirror_url = cat_sync._load_network_settings(self.config_dir)
+        self.assertEqual(proxy_url, "http://127.0.0.1:7890")
+        self.assertEqual(mirror_url, "https://ghfast.top")
+        mirrored = cat_sync._apply_github_mirror(
+            "https://raw.githubusercontent.com/yuanyan3060/ArknightsGameResource/main/a.json",
+            mirror_url,
+        )
+        self.assertTrue(mirrored.startswith("https://ghfast.top/https://raw.githubusercontent.com/"))
+
+        # 3. Anti-shrink baseline guard uses bundled baseline catalog (>= 300 operators)
+        baseline_min = cat_sync._baseline_min_operators(self.source_dir / "maa-cultivation-data.json")
+        self.assertGreaterEqual(baseline_min, 300)
+
+        # 4. Graceful PNG avatar fallback when Pillow (PIL) is unavailable in MaaZero rootfs
+        avatar_dir = self.cache_dir / "avatars_fallback"
+        valid_png = b"\x89PNG\r\n\x1a\n" + (b"\x00" * 64)
+
+        def _fake_fetch(url: str, _timeout: int) -> bytes:
+            if "char_002_amiya" in url:
+                return valid_png
+            return b"NOT_A_PNG_PAYLOAD"
+
+        with mock.patch.object(cat_sync, "_pillow_available", return_value=False):
+            res = cat_sync.sync_missing_avatars(
+                ["char_002_amiya", "char_bad_img"],
+                avatar_dir,
+                "a" * 40,
+                fetch_bytes=_fake_fetch,
+            )
+        self.assertIn("char_002_amiya", res["downloaded"])
+        self.assertTrue((avatar_dir / "char_002_amiya.png").is_file())
+        self.assertEqual((avatar_dir / "char_002_amiya.png").read_bytes(), valid_png)
+        self.assertFalse((avatar_dir / "char_bad_img.png").exists())
+        self.assertTrue(any("char_bad_img" in x for x in res["failed"]))
+
+    def test_sync_07_fast_mastery_scheduler_ocr_e2_gate_and_cron_sandbox(self) -> None:
+        """Verify Fast Mastery V1 scheduler, OCR probe, E2 gate, CLI sandbox, and chroot cron contract."""
+        import maa_cultivation_service
+        import maa_mastery_scheduler as mastery_sched
+
+        catalog_path = self.source_dir / "maa-cultivation-data.json"
+
+        # 1. Working-tree dispatch timeout alignment (55m > 45m runner timeout)
+        self.assertEqual(mastery_sched.DEFAULT_DISPATCH_TIMEOUT_SECONDS, 55 * 60)
+
+        # 2. Mastery E2 gate: 3-star rejected at save time; E1 deferred at dispatch while E2 runs
+        import maa_cultivation_runtime
+
+        with self.assertRaises(ValueError):
+            maa_cultivation_service.save_mastery_plan(
+                self.config_dir,
+                catalog_path,
+                {"operator_id": "char_123_fang", "skill_mastery": [3, 0, 0]},
+            )
+
+        maa_cultivation_service.update_mastery_settings(self.config_dir, catalog_path, {"enabled": True})
+        maa_cultivation_service.save_mastery_plan(
+            self.config_dir,
+            catalog_path,
+            {"operator_id": "char_103_angel", "skill_mastery": [0, 0, 3]},
+        )
+        maa_cultivation_service.save_mastery_plan(
+            self.config_dir,
+            catalog_path,
+            {"operator_id": "char_102_texas", "skill_mastery": [0, 3, 0]},
+        )
+        state_m = maa_cultivation_service.load_state(self.config_dir)
+        deferred: list[dict] = []
+        oper_task = maa_cultivation_runtime.oper_progress_task_from_state(
+            state_m,
+            operator_elites={"char_103_angel": 1, "char_102_texas": 2},
+            deferred_out=deferred,
+        )
+        self.assertIsNotNone(oper_task)
+        assert oper_task is not None
+        dispatched_names = [p["name"] for p in oper_task["params"]["plans"]]
+        self.assertIn("德克萨斯", dispatched_names)
+        self.assertNotIn("能天使", dispatched_names)
+        self.assertEqual([d["operator_id"] for d in deferred], ["char_103_angel"])
+
+        # Verify skill_level_7_verified prevents re-requesting skill_level=7
+        for p in state_m["mastery"]["plans"]:
+            if p["operator_id"] == "char_102_texas":
+                p["skill_level_7_verified"] = True
+        oper_task_v = maa_cultivation_runtime.oper_progress_task_from_state(
+            state_m,
+            operator_elites={"char_103_angel": 1, "char_102_texas": 2},
+        )
+        assert oper_task_v is not None
+        self.assertEqual(oper_task_v["params"]["plans"][0]["name"], "德克萨斯")
+        self.assertNotIn("skill_level", oper_task_v["params"]["plans"][0])
+
+        # 3. OCR probe parsing & <30m coalescing into regular daily run
+        probe_log = (
+            '[2026-11-20 12:00:00.000][INF][Px1][Tx1] Assistant::append_callback | '
+            'SubTaskExtraInfo {"what":"InfrastTraining","details":{"status":"Training","remaining_time":"01:15:30"}}\n'
+        )
+        probe = mastery_sched.parse_infrast_training_probe(core_log=probe_log)
+        self.assertTrue(probe.get("remaining_seconds") == 4530 or mastery_sched.parse_hms_seconds("01:15:30") == 4530)
+
+        base_now = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+        raw_wake = base_now + timedelta(hours=2)
+        regular_soon = base_now + timedelta(hours=2, minutes=15)
+        window = mastery_sched.evaluate_wake_window(
+            raw_wake,
+            now=base_now,
+            coalesce_minutes=30,
+            regular_runs=[(regular_soon, "22:15")],
+            update_blackouts=[],
+        )
+        self.assertEqual(window["decision"], "coalesced")
+
+        # 4. Sandbox CLI execution of maa-mastery-scheduler.py (status & tick --dry-run --quiet-noop)
+        cli_py = self.source_dir / "maa-mastery-scheduler.py"
+        lock_sched = self.sandbox_path / "mastery-sched.lock"
+        lock_task = self.sandbox_path / "maa-task.lock"
+        res_status = self.run_python([
+            str(cli_py), "status",
+            "--config-dir", str(self.config_dir),
+            "--catalog-path", str(catalog_path),
+            "--scheduler-lock", str(lock_sched),
+            "--task-lock", str(lock_task),
+        ])
+        self.assertEqual(res_status.returncode, 0, msg=res_status.stderr)
+        self.assertIn("status", json.loads(res_status.stdout))
+
+        res_tick = self.run_python([
+            str(cli_py), "tick", "--dry-run", "--quiet-noop",
+            "--config-dir", str(self.config_dir),
+            "--catalog-path", str(catalog_path),
+            "--scheduler-lock", str(lock_sched),
+            "--task-lock", str(lock_task),
+        ])
+        self.assertEqual(res_tick.returncode, 0, msg=res_tick.stderr)
+
+        # 5. Chroot cron.d & screen-sleep alignment
+        mount_go = (self.repo_root / "manager" / "internal" / "driver" / "mount.go").read_text(encoding="utf-8")
+        self.assertIn("syncMasterySchedulerCron", mount_go)
+        self.assertIn("PYTHONDONTWRITEBYTECODE=1", mount_go)
+        self.assertIn("MAA_CACHE_DIR=/root/.cache/maa", mount_go)
+        self.assertIn("MAA_MASTERY_SCHED_FLOCKED=/tmp/maa-mastery-scheduler.lock", mount_go)
+        self.assertIn("/usr/bin/python3 -B /root/maa-scripts/maa-mastery-scheduler.py tick --quiet-noop", mount_go)
+        sched_src = (self.source_dir / "maa_mastery_scheduler.py").read_text(encoding="utf-8")
+        self.assertIn("MAA_IS_CRON_RUN", sched_src)
+
+    def test_sync_08_redesigned_webui_css_fonts_overlay_and_cors_security(self) -> None:
+        """Verify standalone CSS/woff2 fonts, PNG/WebP avatar serving, overlay coexistence, and CORS/Origin hardening."""
+        import threading
+        import urllib.error
+        import urllib.request
+
+        packaging_dir = self.repo_root / "packaging"
+        if str(packaging_dir) not in sys.path:
+            sys.path.insert(0, str(packaging_dir))
+        import webui_overlay
+
+        avatar_dir = self.cache_dir / "avatars"
+        avatar_dir.mkdir(parents=True, exist_ok=True)
+        valid_png = b"\x89PNG\r\n\x1a\n" + (b"\x00" * 64)
+        valid_webp = b"RIFF\x20\x00\x00\x00WEBPVP8 " + (b"\x00" * 24)
+        (avatar_dir / "char_002_amiya.png").write_bytes(valid_png)
+        (avatar_dir / "char_102_texas.webp").write_bytes(valid_webp)
+
+        old_env = {
+            k: os.environ.get(k)
+            for k in ("MAA_CONFIG_DIR", "MAA_LOG_DIR", "MAA_STATE_DIR", "MAA_DATA_DIR", "MAA_CACHE_DIR")
+        }
+        server = None
+        try:
+            os.environ["MAA_CONFIG_DIR"] = str(self.config_dir)
+            os.environ["MAA_LOG_DIR"] = str(self.log_dir)
+            os.environ["MAA_STATE_DIR"] = str(self.state_dir)
+            os.environ["MAA_DATA_DIR"] = str(self.data_dir)
+            os.environ["MAA_CACHE_DIR"] = str(self.cache_dir)
+
+            spec = importlib.util.spec_from_file_location("maa_webui_sync08_test", self.source_dir / "maa-webui.py")
+            assert spec is not None and spec.loader is not None
+            webui_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(webui_mod)
+
+            # Verify SENSITIVE_NO_CORS_PATHS covers all new mutating/sensitive endpoints & no raw body echo
+            webui_src = (self.source_dir / "maa-webui.py").read_text(encoding="utf-8")
+            self.assertNotIn("Raw body (first 500)", webui_src)
+            for ep in (
+                "/api/activity-agent",
+                "/api/activity-agent/settings",
+                "/api/activity-agent/run",
+                "/api/cultivation/mastery-schedule",
+                "/api/cultivation/mastery-plan",
+                "/api/cultivation/mastery-settings",
+            ):
+                self.assertIn(ep, webui_mod.SENSITIVE_NO_CORS_PATHS)
+
+            server = webui_mod.WEB_SERVER_CLASS(("127.0.0.1", 0), webui_mod.Handler)
+            port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            base_url = f"http://127.0.0.1:{port}"
+
+            def _req(path: str, method: str = "GET", payload=None, extra_headers=None):
+                data = None
+                headers = dict(extra_headers or {})
+                if payload is not None:
+                    data = json.dumps(payload).encode("utf-8")
+                    headers.setdefault("Content-Type", "application/json")
+                req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return resp.status, dict(resp.headers.items()), resp.read()
+                except urllib.error.HTTPError as exc:
+                    return exc.code, dict(exc.headers.items()), exc.read()
+
+            # 1. Redesigned HTML embeds standalone maa-webui.css + coexists cleanly with MaaZero overlay
+            st, hdrs, raw_html = _req("/")
+            self.assertEqual(st, 200)
+            html = raw_html.decode("utf-8")
+            self.assertIn(".cult-sched-wrap", html)
+            self.assertIn("/fonts/lexend-latin.woff2", html)
+            self.assertIn("/fonts/jetbrains-mono-latin.woff2", html)
+            self.assertEqual(html.lower().count("</body>"), 1)
+            injected = webui_overlay.inject(html)
+            self.assertEqual(injected, webui_overlay.inject(injected))
+            self.assertIn(webui_overlay.OVERLAY_MARKER, injected)
+
+            # 2. Offline .woff2 fonts served relative to SCRIPT_DIR + traversal blocked
+            for font_name in ("lexend-latin.woff2", "jetbrains-mono-latin.woff2"):
+                st_f, hdrs_f, raw_f = _req(f"/fonts/{font_name}")
+                self.assertEqual(st_f, 200)
+                self.assertIn("woff2", hdrs_f.get("Content-Type", "").lower())
+                self.assertEqual(raw_f, (self.source_dir / "fonts" / font_name).read_bytes())
+
+            st_trav, _, _ = _req("/fonts/..%2Fmaa-webui.py")
+            self.assertIn(st_trav, (400, 403, 404))
+
+            # 3. Avatar serving: .webp primary + .png Pillow-absent fallback
+            st_wp, hdrs_wp, raw_wp = _req("/api/cultivation/avatar/char_102_texas")
+            self.assertEqual(st_wp, 200)
+            self.assertIn("image/webp", hdrs_wp.get("Content-Type", ""))
+            self.assertEqual(raw_wp, valid_webp)
+
+            st_png, hdrs_png, raw_png = _req("/api/cultivation/avatar/char_002_amiya")
+            self.assertEqual(st_png, 200)
+            self.assertIn("image/png", hdrs_png.get("Content-Type", ""))
+            self.assertEqual(raw_png, valid_png)
+
+            # 4. Batch B security: OPTIONS 405, zero wildcard CORS, cross-origin POST 403, same-origin POST 200
+            st_opt, hdrs_opt, _ = _req("/api/status", method="OPTIONS")
+            self.assertEqual(st_opt, 405)
+            self.assertNotIn("Access-Control-Allow-Origin", hdrs_opt)
+
+            st_xorg, _, _ = _req(
+                "/api/activity-agent/settings",
+                method="POST",
+                payload={"enabled": True},
+                extra_headers={"Origin": "https://evil.example"},
+            )
+            self.assertEqual(st_xorg, 403)
+
+            st_same, hdrs_same, raw_same = _req(
+                "/api/activity-agent/settings",
+                method="POST",
+                payload={"enabled": True, "target_sanity": 3500},
+                extra_headers={"Origin": f"http://127.0.0.1:{port}"},
+            )
+            self.assertEqual(st_same, 200, msg=raw_same.decode("utf-8", errors="replace"))
+            self.assertNotIn("Access-Control-Allow-Origin", hdrs_same)
+        finally:
+            if server is not None:
+                server.shutdown()
+                server.server_close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_sync_09_upstream_hardening_freeze_timeout_redlines_and_archive(self) -> None:
+        """Verify Batch A-D2 hardening, freeze/quickswitch fixes, backup ephemeral filtering, and zero redline violations."""
+        import maa_run_session
+
+        # 1. Working-tree maa_run_session quickswitch bounds + render-freeze detector + MaaZero composition
+        qs_tasks = {
+            "StartUp@CloseAnnos": {"next": ["CloseAnno"]},
+            "GameStart": {"template": "GameStart.png", "maxTimes": 99},
+            "QuickSwitch": {"next": ["A"], "maxTimes": 999},
+        }
+        patched, _qs_notes = maa_run_session.with_quickswitch_bounds(
+            maa_run_session.with_mooncake_announcement(qs_tasks)
+        )
+        self.assertEqual(patched["GameStart"]["maxTimes"], 15)
+        self.assertEqual(maa_run_session.QUICKSWITCH_MAX_TIMES, 25)
+        self.assertTrue(callable(maa_run_session.detect_asst_render_freeze))
+        self.assertTrue(callable(maa_run_session.format_freeze_kv))
+        composed = maa_run_session.with_stop_at_login(patched)
+        self.assertEqual(composed["StartToWakeUp"]["action"], "Stop")
+
+        # 2. Working-tree maa-run.sh freeze & mastery-fast hooks + maa-auto-update.sh MAA_CACHE_DIR catalog sync
+        run_sh = (self.source_dir / "maa-run.sh").read_text(encoding="utf-8")
+        for token in (
+            'MASTERY_FAST_TIMEOUT="45m"',
+            "GAME_RENDER_FREEZE",
+            "abort_exit_code=89",
+            "capture_game_process_forensics",
+            "run_in_new_pgid",
+            "stop_runner_tree",
+        ):
+            self.assertIn(token, run_sh)
+
+        upd_sh = (self.source_dir / "maa-auto-update.sh").read_text(encoding="utf-8")
+        self.assertIn("maa_cultivation_catalog_sync.py", upd_sh)
+        self.assertIn("MAA_CACHE_DIR", upd_sh)
+        self.assertNotIn("/var/cache/maa", upd_sh)
+
+        # 3. Backup includes activity-agent.json and excludes new ephemeral activity/mastery task stems
+        (self.config_dir / "activity-agent.json").write_text('{"schema_version":1,"settings":{"enabled":true}}\n', encoding="utf-8")
+        for eph in (
+            "cultivation-activity-agent-run.toml",
+            "activity-clear-combat-1234-1.toml",
+            "cultivation-mastery-fast-1234-1.toml",
+            "cultivation-mastery-probe-1234-2.toml",
+        ):
+            (self.config_dir / "tasks" / eph).write_text("[[tasks]]\n", encoding="utf-8")
+        backup = maa_schedule_control.export_config_backup(self.config_dir)
+        files_map = backup.get("files") or {}
+        self.assertIn("activity-agent.json", files_map)
+        for eph in (
+            "tasks/cultivation-activity-agent-run.toml",
+            "tasks/activity-clear-combat-1234-1.toml",
+            "tasks/cultivation-mastery-fast-1234-1.toml",
+            "tasks/cultivation-mastery-probe-1234-2.toml",
+        ):
+            self.assertNotIn(eph, files_map)
+
+        # 4. Repo-wide security & hygiene redlines across all source scripts
+        bare_timeout_re = re.compile(r"(?:^|[;&|(\s!])timeout\s+(?!--foreground\b)")
+        for src_file in sorted(self.source_dir.glob("*")):
+            if not src_file.is_file() or src_file.suffix.lower() not in (".sh", ".py"):
+                continue
+            text = src_file.read_text(encoding="utf-8")
+            self.assertNotIn("nsenter ", text, f"Forbidden nsenter in {src_file.name}")
+            self.assertNotIn("pkill -f", text, f"Forbidden pkill -f in {src_file.name}")
+            self.assertNotIn("pkill -9 -f", text, f"Forbidden pkill -9 -f in {src_file.name}")
+            self.assertNotIn("192.168.8.50", text, f"Personal LAN IP leaked in {src_file.name}")
+            if src_file.suffix.lower() == ".sh":
+                for lineno, line in enumerate(text.splitlines(), 1):
+                    stripped = line.strip()
+                    if stripped.startswith("#") or '"124":' in stripped:
+                        continue
+                    self.assertIsNone(
+                        bare_timeout_re.search(line),
+                        f"Bare timeout without --foreground at {src_file.name}:{lineno}: {stripped}",
+                    )

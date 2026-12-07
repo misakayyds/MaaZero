@@ -12,6 +12,15 @@ import tempfile
 import urllib.request
 
 
+DEFAULT_SEED_INDEX = (
+    Path(__file__).resolve().parent / "infrast-operator-requirements.json"
+)
+_DEFAULT_RUNTIME_CACHE = (
+    Path(os.environ.get("MAA_CACHE_DIR") or "/root/.cache/maa")
+    / "infrast-operator-requirements.json"
+)
+RUNTIME_REQUIREMENTS_CACHE = _DEFAULT_RUNTIME_CACHE
+
 SCHEMA_VERSION = 1
 SOURCE_REPOSITORY = "yuanyan3060/ArknightsGameResource"
 SOURCE_BASE_URL = (
@@ -151,18 +160,122 @@ def save_requirement_index(path: Path, value: dict[str, object]) -> None:
     _atomic_write_json(path, validate_requirement_index(value))
 
 
-def load_requirement_index(path: Path) -> dict[str, object]:
+def _read_and_validate_index(index_path: Path) -> dict[str, object]:
+    value = json.loads(Path(index_path).read_text("utf-8"))
+    return validate_requirement_index(value)
+
+
+def _runtime_cache_candidate(index_path: Path) -> Path | None:
+    env_override = os.environ.get("MAA_INFRAST_REQUIREMENTS_CACHE")
+    if env_override == "":
+        return None
     try:
-        value = json.loads(Path(path).read_text("utf-8"))
-        index = validate_requirement_index(value)
-    except (FileNotFoundError, OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        return {"available": False, "index": None}
+        if index_path.resolve() != DEFAULT_SEED_INDEX.resolve():
+            return None
+        candidates: list[Path] = []
+        if env_override is not None:
+            candidates.append(Path(env_override))
+        elif RUNTIME_REQUIREMENTS_CACHE != _DEFAULT_RUNTIME_CACHE:
+            candidates.append(RUNTIME_REQUIREMENTS_CACHE)
+        else:
+            cache_dir = os.environ.get("MAA_CACHE_DIR", "").strip()
+            if cache_dir:
+                candidates.append(Path(cache_dir) / "infrast-operator-requirements.json")
+            else:
+                candidates.append(RUNTIME_REQUIREMENTS_CACHE)
+            state_dir = os.environ.get("MAA_STATE_DIR", "").strip()
+            if state_dir:
+                candidates.append(Path(state_dir) / "infrast-operator-requirements.json")
+        resolved_index = index_path.resolve()
+        for cache_path in candidates:
+            if cache_path.is_file() and cache_path.resolve() != resolved_index:
+                return cache_path
+        return None
+    except OSError:
+        return None
+
+
+def _parse_generated_at(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _prefer_runtime_cache(
+    cached: dict[str, object],
+    cache_path: Path,
+    seed: dict[str, object],
+    seed_path: Path,
+) -> bool:
+    cached_ops = len(cached.get("operators") or {})
+    seed_ops = len(seed.get("operators") or {})
+    if cached_ops < seed_ops:
+        return False
+    if cached_ops > seed_ops:
+        return True
+    cached_at = _parse_generated_at(cached.get("generated_at"))
+    seed_at = _parse_generated_at(seed.get("generated_at"))
+    if cached_at is not None and seed_at is not None:
+        return cached_at >= seed_at
+    try:
+        return cache_path.stat().st_mtime >= seed_path.stat().st_mtime
+    except OSError:
+        return False
+
+
+def _index_payload(index: dict[str, object]) -> dict[str, object]:
     return {
         "available": True,
         "index": index,
         "generated_at": index.get("generated_at"),
         "source": index.get("source"),
     }
+
+
+def load_requirement_index(
+    path: str | Path, *, use_runtime_cache: bool = True
+) -> dict[str, object]:
+    index_path = Path(path)
+    cached: dict[str, object] | None = None
+    cache_path = _runtime_cache_candidate(index_path) if use_runtime_cache else None
+    if cache_path is not None:
+        try:
+            cached = _read_and_validate_index(cache_path)
+        except (
+            FileNotFoundError,
+            OSError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            ValueError,
+        ):
+            cached = None
+
+    try:
+        seed = _read_and_validate_index(index_path)
+    except (
+        FileNotFoundError,
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+    ):
+        if cached is not None:
+            return _index_payload(cached)
+        return {"available": False, "index": None}
+
+    if (
+        cached is not None
+        and cache_path is not None
+        and _prefer_runtime_cache(cached, cache_path, seed, index_path)
+    ):
+        return _index_payload(cached)
+    return _index_payload(seed)
 
 
 def _add_facility(
@@ -282,7 +395,15 @@ def compare_training(
 
 
 def _fetch_json(url: str) -> dict[str, object]:
-    request = urllib.request.Request(url, headers={"User-Agent": "maa-infrast-hints/1"})
+    target_url = url
+    mirror = (
+        os.environ.get("MAA_GITHUB_MIRROR")
+        or os.environ.get("MAA_RT_GITHUB_MIRROR")
+        or ""
+    ).strip()
+    if mirror and target_url.startswith("https://raw.githubusercontent.com/"):
+        target_url = f"{mirror.rstrip('/')}/{target_url}"
+    request = urllib.request.Request(target_url, headers={"User-Agent": "maa-infrast-hints/1"})
     with urllib.request.urlopen(request, timeout=45) as response:
         value = json.load(response)
     if not isinstance(value, dict):

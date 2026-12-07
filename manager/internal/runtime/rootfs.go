@@ -125,9 +125,35 @@ func verifyMaterializedProject(root *os.Root, project []projectFile) error {
 		if isForbiddenRuntimeName(name) {
 			return fmt.Errorf("%w: %s/%s is a personal-device helper and must not exist in a distribution runtime", ErrUnsafeProject, projectRelDir, name)
 		}
+		if _, ok := allowedProjectAssetDirs[name]; ok {
+			subRel := path.Join(projectRelDir, name)
+			subInfo, err := root.Lstat(filepath.FromSlash(subRel))
+			if err != nil {
+				return fmt.Errorf("%w: %s: %v", ErrUnsafeProject, subRel, err)
+			}
+			if subInfo.Mode()&os.ModeSymlink != 0 || !subInfo.IsDir() {
+				return fmt.Errorf("%w: %s in the activated rootfs must be a real directory", ErrUnsafeProject, subRel)
+			}
+			subNames, err := readDirNames(root, subRel)
+			if err != nil {
+				return fmt.Errorf("%w: %s: %v", ErrUnsafeProject, subRel, err)
+			}
+			for _, child := range subNames {
+				if isForbiddenRuntimeName(child) {
+					return fmt.Errorf("%w: %s/%s is a personal-device helper and must not exist in a distribution runtime", ErrUnsafeProject, subRel, child)
+				}
+			}
+		}
 	}
 	for _, want := range project {
 		rel := path.Join(projectRelDir, want.Name)
+		statInfo, err := root.Lstat(filepath.FromSlash(rel))
+		if err != nil {
+			return fmt.Errorf("%w: %s is missing from the activated rootfs: %v", ErrUnsafeProject, rel, err)
+		}
+		if statInfo.Mode()&os.ModeSymlink != 0 || !statInfo.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s in the activated rootfs must be a regular file", ErrUnsafeProject, rel)
+		}
 		data, err := readFileLimited(root, rel, maxProjectFileBytes)
 		if err != nil {
 			return fmt.Errorf("%w: %s is missing from the activated rootfs: %v", ErrUnsafeProject, rel, err)

@@ -11,6 +11,7 @@ MAA_DATA_DIR="${MAA_DATA_DIR:-/root/.local/share/maa}"
 MAA_STATE_DIR="${MAA_STATE_DIR:-/root/.local/state/maa}"
 MAA_CACHE_DIR="${MAA_CACHE_DIR:-/root/.cache/maa}"
 MAA_LOG_DIR="${MAA_LOG_DIR:-/var/log/maa}"
+export MAA_HOME MAA_CONFIG_DIR MAA_DATA_DIR MAA_STATE_DIR MAA_CACHE_DIR MAA_LOG_DIR
 export PATH="${HOME}/.local/bin:${MAA_HOME}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export LANG="${LANG:-en_US.UTF-8}"
 export PYTHONDONTWRITEBYTECODE=1
@@ -61,6 +62,9 @@ if [[ -n "${MAA_RT_HTTP_PROXY:-}" ]]; then
     export http_proxy="$MAA_RT_HTTP_PROXY" https_proxy="$MAA_RT_HTTP_PROXY"
     export NO_PROXY="127.0.0.1,localhost,::1" no_proxy="127.0.0.1,localhost,::1"
 fi
+if [[ -n "${MAA_RT_GITHUB_MIRROR:-}" ]]; then
+    export MAA_RT_GITHUB_MIRROR
+fi
 DEFAULT_RESOURCE_TARBALL_URL="https://codeload.github.com/MaaAssistantArknights/MaaResource/tar.gz/refs/heads/main"
 if [[ -z "${MAA_RESOURCE_TARBALL_URL:-}" && -n "${MAA_RT_GITHUB_MIRROR:-}" ]]; then
     RESOURCE_TARBALL_URL="${MAA_RT_GITHUB_MIRROR%/}/$DEFAULT_RESOURCE_TARBALL_URL"
@@ -90,6 +94,45 @@ mkdir -p "$LOG_DIR"
 log() {
     local msg="[$(date '+%Y-%m-%d %H:%M:%S')] $*"
     echo "$msg" | tee -a "$LOG_FILE"
+}
+
+trim_log_file() {
+    local f="$1"
+    local max_lines="$2"
+    local keep_lines="$3"
+    local count tmp
+    [[ -f "$f" ]] || return 0
+    count=$(wc -l < "$f" 2>/dev/null | tr -d '[:space:]')
+    [[ "$count" =~ ^[0-9]+$ ]] || return 0
+    if (( count > max_lines )); then
+        tmp="${f}.trim.$$"
+        if tail -n "$keep_lines" "$f" > "$tmp" 2>/dev/null; then
+            mv -f "$tmp" "$f" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+        else
+            rm -f "$tmp" 2>/dev/null || true
+        fi
+    fi
+}
+
+prune_maa_cli_cache() {
+    local cache_dir="${MAA_CACHE_DIR:-/root/.cache/maa}"
+    [[ -d "$cache_dir" ]] || return 0
+
+    rm -f -- \
+        "$cache_dir"/MAA-v*.tar.gz.partial \
+        "$cache_dir"/maa_cli-v*.tar.gz.partial \
+        "$cache_dir"/maa-cli-*.tar.gz.partial 2>/dev/null || true
+
+    local old_file
+    while IFS= read -r old_file; do
+        [[ -n "$old_file" && -f "$old_file" ]] || continue
+        rm -f -- "$old_file" 2>/dev/null || true
+    done < <({ ls -1t "$cache_dir"/MAA-v*-linux-aarch64.tar.gz 2>/dev/null || true; } | tail -n +3)
+
+    while IFS= read -r old_file; do
+        [[ -n "$old_file" && -f "$old_file" ]] || continue
+        rm -f -- "$old_file" 2>/dev/null || true
+    done < <({ ls -1t "$cache_dir"/maa_cli-v*-*.tar.gz 2>/dev/null || true; } | tail -n +3)
 }
 
 cache_progress_summary() {
@@ -314,14 +357,25 @@ if [[ "$resource_updated" -eq 1 && -f "$MAA_DATA_DIR/lib/libMaaCore.so" ]]; then
     else
         log "⚠️ 稳定截图配置补丁应用失败"
     fi
-    mkdir -p "$MAA_STATE_DIR"
+    mkdir -p "$MAA_CACHE_DIR"
     if python3 "$MAA_HOME/maa_infrast_requirements.py" \
         --update \
-        --output "$MAA_STATE_DIR/infrast-operator-requirements.json" \
+        --output "$MAA_CACHE_DIR/infrast-operator-requirements.json" \
         >> "$LOG_FILE" 2>&1; then
         log "✅ 基建技能建议门槛索引已更新"
     else
         log "⚠️ 基建技能建议门槛索引更新失败，保留上一份可用索引"
+    fi
+    if [[ -f "$MAA_HOME/maa_cultivation_catalog_sync.py" ]]; then
+        if timeout --foreground -k 20s 180s python3 "$MAA_HOME/maa_cultivation_catalog_sync.py" \
+            --output "$MAA_CACHE_DIR/maa-cultivation-data.json" \
+            --avatar-dir "$MAA_CACHE_DIR/avatars" \
+            --state-file "$MAA_CACHE_DIR/cultivation-catalog-sync.json" \
+            >> "$LOG_FILE" 2>&1; then
+            log "✅ 培养干员目录与头像缓存已检查/同步"
+        else
+            log "⚠️ 培养干员目录与头像缓存同步失败，保留上一份可用目录"
+        fi
     fi
 elif [[ "$resource_updated" -eq 1 ]]; then
     log "❌ 资源目录已同步，但未检测到核心库 $MAA_DATA_DIR/lib/libMaaCore.so；MaaCore 安装尚未完成"
@@ -334,4 +388,13 @@ fi
 log "=== MAA 检查更新流程完成 ==="
 # 清理超过 30 天的更新日志
 find "$LOG_DIR" -name "update-*.log" -mtime +30 -delete 2>/dev/null || true
+prune_maa_cli_cache
+trim_log_file "$LOG_DIR/cron.log" 4000 2000
+trim_log_file "$LOG_DIR/cron-apk-update.log" 1000 500
+trim_log_file "$LOG_DIR/cron-reboot.log" 1000 500
+if [[ "${MAA_SELF_UPDATE:-0}" != "1" ]]; then
+    trim_log_file "$LOG_DIR/cron-self-update.log" 1000 500
+fi
+trim_log_file "$LOG_DIR/mastery-scheduler.log" 2000 1000
+trim_log_file "$LOG_DIR/operator-scan-cron.log" 1000 500
 exit "$exit_code"

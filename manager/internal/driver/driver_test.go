@@ -539,3 +539,88 @@ func TestNormalizeRootfsProfileRewritesIdLookup(t *testing.T) {
 		t.Fatalf("unexpected rewritten profile: %q", string(got))
 	}
 }
+
+func TestDriverSyncsMasterySchedulerCronOnActivateAndRollback(t *testing.T) {
+	rootfs := t.TempDir()
+	dataRoot := t.TempDir()
+	bundleWithMastery := setupTestProject(t)
+	if err := os.WriteFile(filepath.Join(bundleWithMastery, masterySchedulerScriptName), []byte("#!/usr/bin/env python3\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	bundleWithoutMastery := setupTestProject(t)
+
+	mounter := NewSimulatedMounter()
+	sup := NewSimulatedSupervisor(Config{UpstreamURL: "http://127.0.0.1:8089"})
+	drv, err := New(Config{
+		RootfsPath: rootfs,
+		DataRoot:   dataRoot,
+		Mounter:    mounter,
+		Supervisor: sup,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	if err := drv.Activate(ctx, bundleWithMastery); err != nil {
+		t.Fatalf("activate with mastery scheduler failed: %v", err)
+	}
+
+	cronPath := filepath.Join(rootfs, "etc", "cron.d", masterySchedulerCronName)
+	raw, err := os.ReadFile(cronPath)
+	if err != nil {
+		t.Fatalf("read installed cron.d file: %v", err)
+	}
+	body := string(raw)
+	if strings.Contains(body, "\r") {
+		t.Fatalf("cron.d file must be pure LF, got %q", body)
+	}
+	if !strings.HasSuffix(body, "\n") {
+		t.Fatalf("cron.d file must end with trailing newline")
+	}
+	for _, want := range []string{
+		"PYTHONDONTWRITEBYTECODE=1",
+		"MAA_HOME=/root/maa-scripts",
+		"MAA_CONFIG_DIR=/root/.config/maa",
+		"MAA_CACHE_DIR=/root/.cache/maa",
+		"MAA_LOG_DIR=/var/log/maa",
+		"*/5 * * * * root /usr/bin/flock -n -E 0 -o /tmp/maa-mastery-scheduler.lock",
+		"MAA_MASTERY_SCHED_FLOCKED=/tmp/maa-mastery-scheduler.lock",
+		"/usr/bin/python3 -B /root/maa-scripts/maa-mastery-scheduler.py tick --quiet-noop >> /var/log/maa/mastery-scheduler.log 2>&1",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("cron.d file missing %q:\n%s", want, body)
+		}
+	}
+
+	// Switching / rolling back to a bundle without maa-mastery-scheduler.py must remove cron.d entry
+	if err := drv.Activate(ctx, bundleWithoutMastery); err != nil {
+		t.Fatalf("rollback activate failed: %v", err)
+	}
+	if _, err := os.Stat(cronPath); !os.IsNotExist(err) {
+		t.Fatalf("expected cron.d entry removed on rollback, stat err=%v", err)
+	}
+
+	if err := drv.Stop(ctx); err != nil {
+		t.Fatalf("stop failed: %v", err)
+	}
+}
+
+func TestSyncMasterySchedulerCronRejectsSymlinkCronDir(t *testing.T) {
+	rootfs := t.TempDir()
+	outside := t.TempDir()
+	etcDir := filepath.Join(rootfs, "etc")
+	if err := os.MkdirAll(etcDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(etcDir, "cron.d")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	bundle := setupTestProject(t)
+	if err := os.WriteFile(filepath.Join(bundle, masterySchedulerScriptName), []byte("#!/usr/bin/env python3\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncMasterySchedulerCron(rootfs, bundle); err == nil {
+		t.Fatal("expected error when rootfs/etc/cron.d is a symlink")
+	}
+}

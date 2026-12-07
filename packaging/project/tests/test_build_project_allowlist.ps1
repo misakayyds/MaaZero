@@ -29,16 +29,22 @@ function New-TestSource {
     $webui = @('PORT = 8088', 'server = WEB_SERVER_CLASS(("0.0.0.0", PORT), Handler)', 'print("http://0.0.0.0:{PORT}")') -join "`n"
     [System.IO.File]::WriteAllText((Join-Path $src 'maa-webui.py'), $webui + "`n", $utf8)
     [System.IO.File]::WriteAllText((Join-Path $src 'maa-weekly-editor.js'), "// editor`n", $utf8)
+    [System.IO.File]::WriteAllText((Join-Path $src 'maa-webui.css'), "body{}`n", $utf8)
+    $fonts = Join-Path $src 'fonts'
+    New-Item -ItemType Directory -Force -Path $fonts | Out-Null
+    [System.IO.File]::WriteAllBytes((Join-Path $fonts 'demo.woff2'), [byte[]](0x77, 0x4F, 0x46, 0x32, 0x00, 0x0D, 0x0A, 0x0D, 0x01))
     return $src
 }
 
 $root = New-TestRoot
 try {
     $src = New-TestSource $root; $manifest = Join-Path $root 'project-files.json'
-    Write-Manifest $manifest @('maa-run.sh', 'maa-auto-update.sh', 'maa-webui.py', 'maa-weekly-editor.js')
+    Write-Manifest $manifest @('maa-run.sh', 'maa-auto-update.sh', 'maa-webui.py', 'maa-webui.css', 'maa-weekly-editor.js', 'fonts/demo.woff2')
     $r = Invoke-Build @{ Source = $src; ProjectFiles = $manifest; Out = (Join-Path $root 'out-allowlist') }
     Assert-That ($r.ExitCode -eq 0) "custom allowlist build must succeed: $($r.Output)"
     Assert-That (Test-Path -LiteralPath (Join-Path $root 'out-allowlist\project\maa-weekly-editor.js')) 'listed file must be packaged'
+    Assert-That (Test-Path -LiteralPath (Join-Path $root 'out-allowlist\project\maa-webui.css')) 'listed css file must be packaged'
+    Assert-That (Test-Path -LiteralPath (Join-Path $root 'out-allowlist\project\fonts\demo.woff2')) 'listed woff2 asset must be packaged'
     $r = Invoke-Build @{ Source = $src; ProjectFiles = $manifest; Out = (Join-Path $root 'out-allowlist') }
     Assert-That ($r.ExitCode -ne 0) "existing output directory must not be overwritten: $($r.Output)"
 
@@ -47,7 +53,18 @@ try {
     Assert-That ($r.ExitCode -ne 0 -and $r.Output -match 'allowlist|unknown|unexpected.py') 'unknown legal file must block build'
     Remove-Item -LiteralPath (Join-Path $src 'unexpected.py') -Force
 
-    Write-Manifest $manifest @('maa-run.sh', 'maa-auto-update.sh', 'maa-webui.py', 'maa-weekly-editor.js', 'missing.py')
+    [System.IO.File]::WriteAllBytes((Join-Path $src 'fonts\unlisted.woff2'), [byte[]](0x77, 0x4F, 0x46, 0x32, 0x00, 0x01))
+    $r = Invoke-Build @{ Source = $src; ProjectFiles = $manifest; Out = (Join-Path $root 'out-unknown-font') }
+    Assert-That ($r.ExitCode -ne 0 -and $r.Output -match 'unlisted\.woff2') 'unlisted font asset must block build'
+    Remove-Item -LiteralPath (Join-Path $src 'fonts\unlisted.woff2') -Force
+
+    New-Item -ItemType Directory -Force -Path (Join-Path $src 'fonts\nested') | Out-Null
+    [System.IO.File]::WriteAllBytes((Join-Path $src 'fonts\nested\a.woff2'), [byte[]](0x77, 0x4F, 0x46, 0x32, 0x00, 0x01))
+    $r = Invoke-Build @{ Source = $src; ProjectFiles = $manifest; Out = (Join-Path $root 'out-nested-font') }
+    Assert-That ($r.ExitCode -ne 0 -and $r.Output -match '嵌套|nested') 'nested directory under fonts/ must block build'
+    Remove-Item -LiteralPath (Join-Path $src 'fonts\nested') -Recurse -Force
+
+    Write-Manifest $manifest @('maa-run.sh', 'maa-auto-update.sh', 'maa-webui.py', 'maa-webui.css', 'maa-weekly-editor.js', 'fonts/demo.woff2', 'missing.py')
     $r = Invoke-Build @{ Source = $src; ProjectFiles = $manifest; Out = (Join-Path $root 'out-missing') }
     Assert-That ($r.ExitCode -ne 0 -and $r.Output -match 'missing.py') "missing listed file must block build: $($r.Output)"
     Write-Manifest $manifest @('maa-run.sh', 'maa-run.sh', 'maa-auto-update.sh', 'maa-webui.py')
@@ -56,12 +73,19 @@ try {
     Write-Manifest $manifest @('maa-run.sh', '..\evil.sh', 'maa-auto-update.sh', 'maa-webui.py')
     $r = Invoke-Build @{ Source = $src; ProjectFiles = $manifest; Out = (Join-Path $root 'out-traversal') }
     Assert-That ($r.ExitCode -ne 0 -and $r.Output -match 'traversal|unsafe|evil.sh') 'traversal list entry must block build'
+    Write-Manifest $manifest @('maa-run.sh', 'fonts/evil.sh', 'maa-auto-update.sh', 'maa-webui.py')
+    $r = Invoke-Build @{ Source = $src; ProjectFiles = $manifest; Out = (Join-Path $root 'out-bad-asset-ext') }
+    Assert-That ($r.ExitCode -ne 0 -and $r.Output -match 'evil\.sh') 'non-woff2 asset entry in fonts/ must block build'
+    Write-Manifest $manifest @('maa-run.sh', 'other/demo.woff2', 'maa-auto-update.sh', 'maa-webui.py')
+    $r = Invoke-Build @{ Source = $src; ProjectFiles = $manifest; Out = (Join-Path $root 'out-bad-asset-dir') }
+    Assert-That ($r.ExitCode -ne 0 -and $r.Output -match 'other/demo\.woff2') 'unlisted asset subdir must block build'
     Write-Manifest $manifest @('maa-run.sh', 'tg.txt', 'maa-auto-update.sh', 'maa-webui.py')
     $r = Invoke-Build @{ Source = $src; ProjectFiles = $manifest; Out = (Join-Path $root 'out-credential') }
     Assert-That ($r.ExitCode -ne 0 -and $r.Output -match 'credential|tg.txt') 'credential list entry must block build'
     Write-Manifest $manifest @('maa-run.sh', 'start_webui.sh', 'maa-auto-update.sh', 'maa-webui.py')
     $r = Invoke-Build @{ Source = $src; ProjectFiles = $manifest; Out = (Join-Path $root 'out-device') }
     Assert-That ($r.ExitCode -ne 0 -and $r.Output -match 'device|start_webui') 'device-danger list entry must block build'
+    Write-Manifest $manifest @('maa-run.sh', 'maa-auto-update.sh', 'maa-webui.py', 'maa-webui.css', 'maa-weekly-editor.js', 'fonts/demo.woff2')
 
     $realCopy = Join-Path $root 'real-copy'; Copy-Item -LiteralPath (Join-Path $RepoRoot 'packaging\project\source') -Destination $realCopy -Recurse
     [System.IO.File]::WriteAllText((Join-Path $realCopy 'unexpected.py'), "print(1)`n", $utf8)
@@ -84,7 +108,7 @@ try {
     $linkCreated = $false
     try { New-Item -ItemType SymbolicLink -Path (Join-Path $src 'linked.sh') -Target (Join-Path $src 'maa-run.sh') -ErrorAction Stop | Out-Null; $linkCreated = $true } catch { }
     if ($linkCreated) {
-        Write-Manifest $manifest @('maa-run.sh', 'maa-auto-update.sh', 'maa-webui.py', 'maa-weekly-editor.js', 'linked.sh')
+        Write-Manifest $manifest @('maa-run.sh', 'maa-auto-update.sh', 'maa-webui.py', 'maa-webui.css', 'maa-weekly-editor.js', 'fonts/demo.woff2', 'linked.sh')
         $r = Invoke-Build @{ Source = $src; ProjectFiles = $manifest; Out = (Join-Path $root 'out-link') }
         Assert-That ($r.ExitCode -ne 0 -and $r.Output -match 'symlink|reparse|link') 'source link must be rejected'
     } else {

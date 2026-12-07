@@ -140,7 +140,7 @@ function renderMedicinePlan() {
     ? '<div class="help" role="status">当前「培养目标」已开启接管：此处的开关及阈值与培养目标页理智药档位实时双向同步。</div>'
     : '';
   return `<section class="card medicine-plan">
-    ${loadNotice}${coordNotice}<div class="page-head"><div><div class="section-title">理智药策略</div><div class="help">每个匹配的限时关卡使用同一个全局材料阈值，默认 80。</div></div>
+    ${loadNotice}${coordNotice}<div class="seam-pane-head" style="padding:0 0 12px;border-bottom:1px solid var(--border);margin-bottom:12px"><div><div class="section-title" style="margin:0">理智药策略</div><div class="help" style="margin-top:4px">每个匹配的限时关卡使用同一个全局材料阈值，默认 80。</div></div>
       <label class="switch-label">使用理智药 <input id="medicine-enabled" type="checkbox" ${draft.enabled?'checked':''} onchange="setMedicineEnabled(this.checked)"></label></div>
     <div class="info-grid">
       <div class="info-box"><span>药证据时刻 / 数量</span><strong>${formatMedicineTimestamp(evidence.observed_at)} / ${evidence.remaining_count ?? '未知'}</strong><div>来源：${esc(evidence.source || '未知')}；${medicineEvidenceStatus(evidence)}</div></div>
@@ -148,10 +148,10 @@ function renderMedicinePlan() {
       <div class="info-box"><span>阈值</span><input id="medicine-threshold" type="number" min="0" max="9999" step="1" value="${esc(String(draft.threshold))}" onchange="setMedicineThreshold(this.value)"></div>
       <div class="info-box"><span>当前决定</span><strong>${esc(medicineDecisionLabel(decision.action))}</strong><div>${esc(decision.reason || '暂无等待原因')}</div></div>
     </div>
-    <div class="section-title">目标材料与下一次 02:00</div><ul class="medicine-rules">${rows}</ul>
+    <div class="section-title" style="margin-top:14px">目标材料与下一次 02:00</div><ul class="medicine-rules">${rows}</ul>
     <div class="help">${esc(medicinePolicyText(payload))}</div>
     <div class="help">集中用药受 150 分钟运行时限约束；成功退出不代表药品已经全部使用。确认已用药：<strong>${esc(String(confirmed))}</strong>；本批次状态：<strong>${esc(String(attemptStatus))}</strong>。</div>
-    <button class="btn btn-p" type="button" onclick="saveMedicineSettings()" ${state.saving?'disabled':''}>${state.saving?'保存中…':'保存理智药设置'}</button>
+    <div class="btn-row"><button class="btn btn-p" type="button" onclick="saveMedicineSettings()" ${state.saving?'disabled':''}>${state.saving?'保存中…':'保存理智药设置'}</button></div>
   </section>`;
 }
 
@@ -204,7 +204,7 @@ async function saveMedicineSettings(enabled, threshold) {
     }
     await syncCultivationAfterWeeklyChange();
     result = true;
-    message = ['ok', '理智药设置已保存并读取确认 ✓'];
+    message = ['ok', '理智药设置已保存并读取确认'];
   } catch (error) {
     state.error = '保存未确认：' + (error.message || error);
     message = ['err', state.error];
@@ -282,7 +282,7 @@ async function toggleWeeklyPlan(enabled) {
     applyWeeklyOperationPayload(payload);
     await reloadMedicinePlan();
     await syncCultivationAfterWeeklyChange();
-    message = ['ok', enabled ? '周计划已启用 ✓' : '周计划已关闭，恢复 daily.toml ✓'];
+    message = ['ok', enabled ? '周计划已启用' : '周计划已关闭，恢复 daily.toml'];
   } catch (error) {
     message = ['err', '周计划设置未确认: ' + error.message];
   } finally {
@@ -343,7 +343,7 @@ async function saveWeeklyDay() {
     await reloadMedicinePlan();
     await syncCultivationAfterWeeklyChange();
     render();
-    showMsg('ok', `${planWeekdayName(weekday)}配置已保存并读取确认 ✓${S.weeklyDirty?'；仍有新的未保存修改':''}`);
+    showMsg('ok', `${planWeekdayName(weekday)}配置已保存并读取确认${S.weeklyDirty?'；仍有新的未保存修改':''}`);
     return !S.weeklyDirty;
   } catch (error) {
     showMsg('err', '保存未确认: ' + error.message);
@@ -379,7 +379,7 @@ async function copyWeeklyDay() {
     applyWeeklyOperationPayload(payload);
     await reloadMedicinePlan();
     await syncCultivationAfterWeeklyChange();
-    message = ['ok', `已复制到 ${names} ✓`];
+    message = ['ok', `已复制到 ${names}`];
   } catch (error) {
     message = ['err', '复制未确认: ' + error.message];
   } finally {
@@ -423,12 +423,11 @@ function renderWeeklyPlan() {
     ? `<div class="info-box"><span>基建所有权</span><strong>独立基建排班已接管</strong><div class="infrast-plan-meta">本页不重复显示基础 Infrast 编辑；原任务仍保留。</div></div>`
     : `<div class="info-box"><span>基础基建</span><strong>${infrastTask?'已启用':'未启用'}</strong><div class="infrast-plan-meta">基础基建任务配置${infrastTask?'继续随当日计划运行':'当前日没有启用的 Infrast 任务'}</div></div>`;
   return `<fieldset ${S.weeklyBusy?'disabled':''} style="border:0;margin:0;padding:0;min-width:0">
-    ${S.weeklyBusy?'<div class="help" role="status">正在处理，请稍候…</div>':''}
-    <div class="page-head"><div><h2>周计划</h2><p>${esc(mode)}。关闭不会删除七天配置。</p></div><label class="switch-label">周计划已${wp.enabled?'启用':'关闭'} <input type="checkbox" ${wp.enabled?'checked':''} onchange="toggleWeeklyPlan(this.checked)"></label></div>
-    <div class="help">以下预览各星期下一次游戏日的配置；北京时间 04:00 换日，活动按对应日期判断。</div>
+    ${S.weeklyBusy?'<div class="control-strip" role="status">正在处理，请稍候…</div>':''}
+    <div class="page-head"><div><h2>周计划</h2><p>${esc(mode)}。关闭不会删除七天配置 · 北京时间 04:00 换日。</p></div><label class="switch-label">周计划已${wp.enabled?'启用':'关闭'} <input type="checkbox" ${wp.enabled?'checked':''} onchange="toggleWeeklyPlan(this.checked)"></label></div>
     ${renderWeekStrip({clickable:true,selected:S.weeklyDay,preferConfigured:true})}
     <section class="card weekly-editor"><section><div class="section-title">${esc(planWeekdayName(S.weeklyDay))}计划${S.weeklyDirty?' · 未保存':''}</div>
-      <label class="eyebrow" for="weekly-stage-select">当日关卡</label>
+      <label class="field-label" for="weekly-stage-select">当日关卡</label>
       <div class="help">重新选关会替换该任务原有选关规则；活动关卡按自身时间窗生效，结束后回落兜底。其他任务和用药参数保留。</div>
       ${fightTask ? `<select id="weekly-stage-select" class="stage-select" onchange="setWeeklyPrimaryStage(this.value)">${stageOptions}</select>
       <div class="stage-validation ${validationClass}">关卡开放状态：${esc(availability.label)}</div>` : '<div class="help">当前日没有启用的作战任务，请在高级任务配置中添加。</div>'}
@@ -440,8 +439,8 @@ function renderWeeklyPlan() {
       ${infrastBlock}<div class="info-box"><span>下次游戏日</span><strong>${esc(formatCalendarDate(selectedDate,true))}</strong></div>
     </div></section></section>
     ${renderMedicinePlan()}
-    <div class="weekly-actions"><button class="btn btn-p" onclick="saveWeeklyDay()">保存${esc(planWeekdayName(S.weeklyDay))}计划</button><button class="btn btn-s" onclick="document.getElementById('weekly-copy-panel').open=true">复制到其他日期</button></div>
-    <details class="card" id="weekly-copy-panel"><summary>复制当前日到其他日期</summary><div class="help">${targets}</div><button class="btn btn-s" style="margin-top:12px" onclick="copyWeeklyDay()">复制选中星期</button></details>
+    <div class="weekly-actions"><button type="button" class="btn btn-p" onclick="saveWeeklyDay()">保存${esc(planWeekdayName(S.weeklyDay))}计划</button><button type="button" class="btn btn-s" onclick="document.getElementById('weekly-copy-panel').open=true">复制到其他日期</button></div>
+    <details class="advanced-panel" id="weekly-copy-panel"><summary>复制当前日到其他日期</summary><div class="advanced-body card"><div class="help" style="margin-top:0">${targets}</div><div class="btn-row"><button type="button" class="btn btn-s" onclick="copyWeeklyDay()">复制选中星期</button></div></div></details>
     <details class="advanced-panel"${S.weeklyAdvancedOpen?' open':''} ontoggle="setWeeklyAdvancedOpen(this.open)"><summary>高级任务配置</summary><div class="advanced-body">${renderTasks(true)}</div></details></fieldset>`;
 }
 

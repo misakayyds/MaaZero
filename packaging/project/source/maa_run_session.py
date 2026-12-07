@@ -9,10 +9,12 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import copy
+from datetime import datetime
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -28,6 +30,19 @@ DEFAULT_API = 'https://api.maa.plus/MaaAssistantArknights/api'
 MAX_AGE = 3 * 3600
 CACHE_INTERVAL = 6 * 3600
 MAX_BYTES = 8 * 1024 * 1024
+QUICKSWITCH_MAX_TIMES = 25
+FREEZE_TAIL_BYTES = 327680
+FREEZE_MIN_FRAMES = 60
+FREEZE_MIN_SECONDS = 120
+FREEZE_MIN_CLICKS = 45
+FREEZE_MAX_STALE_SECONDS = 120
+_ASST_SCREENCAP_RE = re.compile(
+    r'^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\.\d+\].*screencap.*ret 0 , cost \d+ ms , stdout size: (\d+)'
+)
+_ASST_SUBTASK_START_RE = re.compile(
+    r'^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\.\d+\].*SubTaskStart (\{.*\})$'
+)
+_ASST_TASKCHAIN_RE = re.compile(r'TaskChain(Start|Completed|Error|Stopped) (\{.*\})$')
 TARGETS = [('gui/StageActivityV2.json', 'StageActivityV2.json')]
 for prefix in ('', 'platform_diff/iOS/resource/', 'global/YoStarEN/resource/',
                'global/YoStarJP/resource/', 'global/YoStarKR/resource/', 'global/txwy/resource/'):
@@ -56,11 +71,16 @@ def fetch(url: str) -> tuple[bytes, str]:
 
 
 def _local_fallback_bytes(local: str) -> tuple[bytes, str] | None:
+    if not local:
+        return None
     cache_root = Path(os.environ.get('MAA_CACHE_DIR') or
                       str(Path(os.environ.get('XDG_CACHE_HOME') or Path.home()/'.cache')/'maa'))
     data_root = Path(os.environ.get('MAA_DATA_DIR') or
                      str(Path(os.environ.get('XDG_DATA_HOME') or Path.home()/'.local/share')/'maa'))
     candidates = [cache_root / local, data_root / local]
+    res_override = os.environ.get('MAA_RESOURCE_DIR')
+    if res_override and local.startswith('resource/'):
+        candidates.append(Path(res_override) / local[len('resource/'):])
     for candidate in candidates:
         if not candidate.is_file():
             continue
@@ -72,7 +92,8 @@ def _local_fallback_bytes(local: str) -> tuple[bytes, str] | None:
                 return raw, etag
         except Exception:
             continue
-    base_tasks = data_root / 'resource/tasks/tasks.json'
+    res_root = Path(res_override) if res_override else (data_root / 'resource')
+    base_tasks = res_root / 'tasks/tasks.json'
     if base_tasks.is_file() and local in (
         'StageActivityV2.json',
         'resource/platform_diff/iOS/resource/tasks/tasks.json',
@@ -81,16 +102,28 @@ def _local_fallback_bytes(local: str) -> tuple[bytes, str] | None:
     return None
 
 
-def download_one(url: str, local: str, target: Path, *, sleep=time.sleep) -> None:
+def download_one(
+    url: str,
+    local_or_target: str | Path,
+    target: Path | None = None,
+    *,
+    sleep=time.sleep,
+) -> None:
+    if target is None:
+        local = ''
+        dest_target = Path(local_or_target)
+    else:
+        local = str(local_or_target)
+        dest_target = Path(target)
     for attempt in range(1, 3):
         try:
             data, etag = fetch(url)
             if not isinstance(json.loads(data), dict):
                 raise SessionError('resource JSON must be an object')
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
+            dest_target.parent.mkdir(parents=True, exist_ok=True)
+            dest_target.write_bytes(data)
             # This timestamp represents a just-completed, validated HTTP fetch.
-            Path(str(target) + '.etag').write_text(etag, encoding='utf-8')
+            Path(str(dest_target) + '.etag').write_text(etag, encoding='utf-8')
             print(f'[RUN_SESSION] fetched {url}', flush=True)
             return
         except Exception as error:
@@ -102,9 +135,9 @@ def download_one(url: str, local: str, target: Path, *, sleep=time.sleep) -> Non
     fallback = _local_fallback_bytes(local)
     if fallback is not None:
         data, etag = fallback
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-        Path(str(target) + '.etag').write_text(etag, encoding='utf-8')
+        dest_target.parent.mkdir(parents=True, exist_ok=True)
+        dest_target.write_bytes(data)
+        Path(str(dest_target) + '.etag').write_text(etag, encoding='utf-8')
         print(f'[RUN_SESSION] offline/CDN fallback used for {local}', flush=True)
         return
     raise SessionError(f'hot update failed: {url}')
@@ -213,6 +246,253 @@ def with_stop_at_login(tasks: dict) -> dict:
     return result
 
 
+def _is_bounded_quickswitch_key(key: str) -> bool:
+    if key == 'QuickSwitch@Confirm':
+        return True
+    return ('@QuickSwitch@' in key or key.startswith('QuickSwitch@')) and (
+        key.endswith('@Open') or key.endswith('@Entry')
+    )
+
+
+def with_quickswitch_bounds(
+    tasks: dict,
+    base_tasks: dict | None = None,
+    quickswitch_tasks: dict | None = None,
+    *,
+    max_times: int = QUICKSWITCH_MAX_TIMES,
+) -> tuple[dict, list[str]]:
+    """Bound QuickSwitch self-loop retries per snapshot so frozen UI cannot spin 150m."""
+    result = copy.deepcopy(tasks)
+    base = base_tasks or {}
+    qs = quickswitch_tasks or {}
+    candidate_keys = sorted({
+        key
+        for source in (qs, base, result)
+        if isinstance(source, dict)
+        for key in source
+        if isinstance(key, str) and _is_bounded_quickswitch_key(key)
+    })
+    patched_keys: list[str] = []
+    for key in candidate_keys:
+        merged: dict = {}
+        for source in (qs, base, result):
+            item = source.get(key) if isinstance(source, dict) else None
+            if isinstance(item, dict):
+                merged.update(copy.deepcopy(item))
+        if not merged:
+            continue
+        existing = merged.get('maxTimes')
+        if isinstance(existing, int) and not isinstance(existing, bool) and existing > 0:
+            merged['maxTimes'] = min(existing, max_times)
+        else:
+            merged['maxTimes'] = max_times
+        result[key] = merged
+        patched_keys.append(key)
+    return result, patched_keys
+
+
+def detect_asst_render_freeze(
+    asst_log: Path,
+    *,
+    max_tail_bytes: int = FREEZE_TAIL_BYTES,
+    min_identical_frames: int = FREEZE_MIN_FRAMES,
+    min_stall_seconds: int = FREEZE_MIN_SECONDS,
+    min_click_repeats: int = FREEZE_MIN_CLICKS,
+    max_stale_seconds: int = FREEZE_MAX_STALE_SECONDS,
+    now: datetime | None = None,
+) -> dict:
+    """Detect sustained byte-identical screencap stall in the bounded tail of asst.log."""
+    empty = {
+        'suspect': False,
+        'click_loop': False,
+        'reason': 'not_frozen',
+        'taskchain': '',
+        'task': '',
+        'action': '',
+        'click_count': 0,
+        'exec_times': 0,
+        'same_size': 0,
+        'same_count': 0,
+        'span_seconds': 0,
+        'age_seconds': -1,
+        'first_ts': '',
+        'last_ts': '',
+    }
+    if not asst_log.is_file():
+        empty['reason'] = 'missing_log'
+        return empty
+    try:
+        file_size = asst_log.stat().st_size
+        seek_pos = max(0, file_size - max(4096, int(max_tail_bytes)))
+        with asst_log.open('rb') as handle:
+            if seek_pos > 0:
+                handle.seek(seek_pos)
+                handle.readline()
+            tail_text = handle.read().decode('utf-8', errors='replace')
+    except OSError:
+        empty['reason'] = 'read_error'
+        return empty
+
+    current_chain = ''
+    seen_startup = False
+    same_size = 0
+    same_count = 0
+    first_ts: datetime | None = None
+    last_ts: datetime | None = None
+    click_key: tuple[str, str, str] | None = None
+    click_count = 0
+    click_last_exec = 0
+    last_task = ''
+    last_action = ''
+
+    for line in tail_text.splitlines():
+        cm = _ASST_TASKCHAIN_RE.search(line)
+        if cm:
+            kind = cm.group(1)
+            chain_name = ''
+            try:
+                chain_name = str(json.loads(cm.group(2)).get('taskchain') or '')
+            except ValueError:
+                chain_name = ''
+            same_size = 0
+            same_count = 0
+            first_ts = None
+            last_ts = None
+            click_key = None
+            click_count = 0
+            click_last_exec = 0
+            last_task = ''
+            last_action = ''
+            if kind == 'Start':
+                current_chain = chain_name
+                seen_startup = (chain_name == 'StartUp')
+            else:
+                current_chain = ''
+                seen_startup = False
+            continue
+
+        if '"taskchain":"StartUp"' in line:
+            seen_startup = True
+            current_chain = 'StartUp'
+
+        sm = _ASST_SCREENCAP_RE.match(line)
+        if sm:
+            try:
+                ts = datetime.strptime(sm.group(1), '%Y-%m-%d %H:%M:%S')
+            except ValueError:
+                continue
+            sz = int(sm.group(2))
+            if sz <= 100000:
+                same_size = 0
+                same_count = 0
+                first_ts = None
+                last_ts = None
+                click_key = None
+                click_count = 0
+                click_last_exec = 0
+            elif sz == same_size:
+                same_count += 1
+                last_ts = ts
+            else:
+                same_size = sz
+                same_count = 1
+                first_ts = ts
+                last_ts = ts
+                click_key = None
+                click_count = 0
+                click_last_exec = 0
+            continue
+
+        stm = _ASST_SUBTASK_START_RE.match(line)
+        if stm:
+            try:
+                payload = json.loads(stm.group(2))
+            except ValueError:
+                continue
+            tc = str(payload.get('taskchain') or current_chain or '')
+            if tc:
+                current_chain = tc
+                if tc == 'StartUp':
+                    seen_startup = True
+            details = payload.get('details')
+            if not isinstance(details, dict):
+                continue
+            action = str(details.get('action') or '')
+            task = str(details.get('task') or '')
+            exec_times = details.get('exec_times')
+            if task:
+                last_task = task
+            if action:
+                last_action = action
+            if (
+                same_count >= 1
+                and action in ('ClickSelf', 'ClickRect')
+                and isinstance(exec_times, int)
+                and not isinstance(exec_times, bool)
+            ):
+                key = (current_chain, task, action)
+                if key == click_key and exec_times > click_last_exec:
+                    click_count += 1
+                    click_last_exec = exec_times
+                else:
+                    click_key = key
+                    click_count = 1
+                    click_last_exec = exec_times
+
+    now_dt = now if now is not None else datetime.now()
+    span_seconds = int((last_ts - first_ts).total_seconds()) if first_ts and last_ts else 0
+    age_seconds = int((now_dt - last_ts).total_seconds()) if last_ts else -1
+    fresh = last_ts is not None and (-60 <= age_seconds <= max_stale_seconds)
+
+    result = {
+        'suspect': False,
+        'click_loop': False,
+        'reason': 'not_frozen',
+        'taskchain': current_chain,
+        'task': (click_key[1] if click_key else last_task),
+        'action': (click_key[2] if click_key else last_action),
+        'click_count': click_count,
+        'exec_times': click_last_exec,
+        'same_size': same_size,
+        'same_count': same_count,
+        'span_seconds': span_seconds,
+        'age_seconds': age_seconds,
+        'first_ts': first_ts.strftime('%Y-%m-%d %H:%M:%S') if first_ts else '',
+        'last_ts': last_ts.strftime('%Y-%m-%d %H:%M:%S') if last_ts else '',
+    }
+    if seen_startup or current_chain == 'StartUp':
+        result['reason'] = 'in_startup'
+        return result
+    if not fresh:
+        result['reason'] = 'stale_or_empty'
+        return result
+    if same_count >= min_identical_frames and span_seconds >= min_stall_seconds:
+        result['suspect'] = True
+        result['click_loop'] = click_count >= min_click_repeats
+        result['reason'] = 'static_frame_click_loop' if result['click_loop'] else 'static_frame_stall'
+    return result
+
+
+def format_freeze_kv(info: dict) -> str:
+    def _clean(val: object) -> str:
+        return re.sub(r'[^A-Za-z0-9_.:@/-]', '_', str(val))
+
+    return '\n'.join([
+        f"SUSPECT={1 if info.get('suspect') else 0}",
+        f"CLICK_LOOP={1 if info.get('click_loop') else 0}",
+        f"REASON={_clean(info.get('reason', 'unknown'))}",
+        f"TASKCHAIN={_clean(info.get('taskchain', ''))}",
+        f"TASK={_clean(info.get('task', ''))}",
+        f"ACTION={_clean(info.get('action', ''))}",
+        f"CLICK_COUNT={int(info.get('click_count', 0))}",
+        f"EXEC_TIMES={int(info.get('exec_times', 0))}",
+        f"SAME_SIZE={int(info.get('same_size', 0))}",
+        f"SAME_COUNT={int(info.get('same_count', 0))}",
+        f"SPAN_SECONDS={int(info.get('span_seconds', 0))}",
+        f"AGE_SECONDS={int(info.get('age_seconds', -1))}",
+    ])
+
+
 def prepare(config_dir: Path, dest: Path) -> None:
     dest.mkdir(mode=0o700, parents=True, exist_ok=False)
     api = DEFAULT_API
@@ -230,9 +510,30 @@ def prepare(config_dir: Path, dest: Path) -> None:
     ))
     base_path = res_dir/'tasks/tasks.json'
     base = json.loads(base_path.read_text(encoding='utf-8')) if base_path.is_file() else {}
+    qs_path = res_dir/'tasks/UiTheme/QuickSwitch.json'
+    qs_base = json.loads(qs_path.read_text(encoding='utf-8')) if qs_path.is_file() else {}
     cn_tasks = dest/'cache/resource/tasks/tasks.json'
     patched_tasks = with_mooncake_announcement(
         json.loads(cn_tasks.read_text(encoding='utf-8')), base)
+    patched_tasks, qs_patched = with_quickswitch_bounds(patched_tasks, base, qs_base)
+    if qs_patched:
+        print(
+            f'[RUN_SESSION] QuickSwitch retry bounds applied ({len(qs_patched)} tasks, maxTimes={QUICKSWITCH_MAX_TIMES})',
+            flush=True,
+        )
+    try:
+        from maa_activity_agent import apply_session_overlays
+
+        patched_tasks = apply_session_overlays(
+            patched_tasks,
+            config_dir=config_dir,
+            resource_dir=res_dir,
+            activity_file=dest/'cache/StageActivityV2.json',
+        )
+        print('[RUN_SESSION] activity plot-fix & Day-1 stage overlay applied to snapshot', flush=True)
+    except Exception as overlay_err:
+        print(f'[RUN_SESSION] activity overlay skipped: {type(overlay_err).__name__}',
+              file=sys.stderr, flush=True)
     if os.environ.get('MAA_STARTUP_STOP_AT_LOGIN') == '1':
         patched_tasks = with_stop_at_login(patched_tasks)
         print('[RUN_SESSION] stop-at-login guard enabled for this snapshot', flush=True)
@@ -320,20 +621,72 @@ def build_command(root: Path, original: Path, args: list[str], maa: str,
         '[resource]\nauto_update = false\n[hot_update]\n'
         f'api_url = {json.dumps(manifest["api"])}\ncheck_interval = {CACHE_INTERVAL}\n', encoding='utf-8')
     env = dict(os.environ)
-    env.update(MAA_CONFIG_DIR=str(phase), MAA_CACHE_DIR=str(root/'cache'))
+    cache_dir = root/'cache'
+    if env.get('MAA_ACTIVITY_TR_BYPASS') == '1':
+        tr_cache = phase/'tr-cache'
+        for item in cache_dir.rglob('*'):
+            rel = item.relative_to(cache_dir)
+            dst = tr_cache/rel
+            if item.is_dir():
+                dst.mkdir(parents=True, exist_ok=True)
+            elif rel.as_posix() == 'resource/tasks/tasks.json':
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                tdata = json.loads(item.read_text(encoding='utf-8'))
+                bypass = tdata.get('Copilot@WaitUntilEndOfAction-Bypass', {
+                    'algorithm': 'JustReturn',
+                    'maxTimes': 50,
+                    'exceededNext': ['Copilot@EndOfAction-Bypass'],
+                    'next': [
+                        'Copilot@SkipThePreBattlePlot',
+                        'Copilot@EndOfAction-Bypass',
+                        'Copilot@EndOfAction-Sandbox',
+                        'Copilot@FightMissionFailed',
+                        'Copilot@WaitUntilEndOfAction-Bypass',
+                    ],
+                })
+                tdata['Copilot@WaitUntilEndOfAction'] = copy.deepcopy(bypass)
+                dst.write_text(json.dumps(tdata, ensure_ascii=False), encoding='utf-8')
+            else:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(item.read_bytes())
+        cache_dir = tr_cache
+        env.pop('MAA_ACTIVITY_TR_BYPASS', None)
+        print('[RUN_SESSION] tutorial 2-star bypass enabled for this phase only', flush=True)
+    env.update(MAA_CONFIG_DIR=str(phase), MAA_CACHE_DIR=str(cache_dir))
     return [maa, *args], env
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument('mode', choices=('prepare', 'exec'))
-    parser.add_argument('--session', required=True, type=Path)
-    parser.add_argument('--config-dir', required=True, type=Path)
+    parser.add_argument('mode', choices=('prepare', 'exec', 'detect-freeze'))
+    parser.add_argument('--session', type=Path)
+    parser.add_argument('--config-dir', type=Path)
     parser.add_argument('--maa', default='maa')
+    parser.add_argument('--asst-log', type=Path)
+    parser.add_argument('--min-frames', type=int, default=FREEZE_MIN_FRAMES)
+    parser.add_argument('--min-seconds', type=int, default=FREEZE_MIN_SECONDS)
+    parser.add_argument('--min-clicks', type=int, default=FREEZE_MIN_CLICKS)
+    parser.add_argument('--format', choices=('json', 'kv'), default='json')
     argv = sys.argv[1:]
     boundary = argv.index('--') if '--' in argv else len(argv)
     options = parser.parse_args(argv[:boundary])
     try:
+        if options.mode == 'detect-freeze':
+            if options.asst_log is None:
+                raise SessionError('detect-freeze requires --asst-log')
+            info = detect_asst_render_freeze(
+                options.asst_log,
+                min_identical_frames=options.min_frames,
+                min_stall_seconds=options.min_seconds,
+                min_click_repeats=options.min_clicks,
+            )
+            if options.format == 'kv':
+                print(format_freeze_kv(info), flush=True)
+            else:
+                print(json.dumps(info, ensure_ascii=False), flush=True)
+            return 0
+        if options.session is None or options.config_dir is None:
+            raise SessionError(f'{options.mode} requires --session and --config-dir')
         if options.mode == 'prepare':
             prepare(options.config_dir, options.session)
             return 0

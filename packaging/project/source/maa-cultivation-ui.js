@@ -30,6 +30,8 @@ function cultivationState() {
   var state = S.cultivation;
   if (state.goalBusyId === undefined) state.goalBusyId = '';
   if (state.fetchSeq === undefined) state.fetchSeq = 0;
+  if (state.catalog === undefined) state.catalog = null;
+  if (state.catalogVersion === undefined) state.catalogVersion = '';
   if (state.pollFingerprint === undefined) state.pollFingerprint = '';
   if (state.balanceDirty === undefined) state.balanceDirty = false;
   if (state.balanceSaving === undefined) state.balanceSaving = false;
@@ -40,7 +42,40 @@ function cultivationState() {
   if (state.masteryError === undefined) state.masteryError = '';
   if (state.masteryNotice === undefined) state.masteryNotice = '';
   if (state.activeSearchId === undefined) state.activeSearchId = '';
+  if (state.actAgentDraft === undefined) state.actAgentDraft = null;
+  if (state.actAgentDirty === undefined) state.actAgentDirty = false;
+  if (state.actAgentSaving === undefined) state.actAgentSaving = false;
+  if (state.actAgentError === undefined) state.actAgentError = '';
+  if (state.actAgentNotice === undefined) state.actAgentNotice = '';
+  if (state.activeTab === undefined) state.activeTab = 'goals';
   return state;
+}
+
+function cultivationSetTab(tab) {
+  var state = cultivationState();
+  var next = (tab === 'activity' || tab === 'mastery') ? tab : 'goals';
+  state.activeTab = next;
+  if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+    var tabs = ['goals', 'activity', 'mastery'];
+    var mounted = false;
+    tabs.forEach(function(key) {
+      var btn = document.getElementById('cultTabBtn_' + key);
+      var panel = document.getElementById('cultTabPanel_' + key);
+      if (btn && btn.classList) {
+        btn.classList.toggle('is-active', key === next);
+        btn.setAttribute('aria-selected', key === next ? 'true' : 'false');
+        mounted = true;
+      }
+      if (panel && panel.classList) {
+        var wasActive = panel.classList.contains('is-active');
+        panel.classList.toggle('is-active', key === next);
+        panel.classList.toggle('is-switching', key === next && !wasActive);
+        mounted = true;
+      }
+    });
+    if (mounted) return;
+  }
+  if (typeof render === 'function' && S.page === 'cultivation') render();
 }
 
 function cultivationData() {
@@ -53,6 +88,64 @@ function cultivationMastery() {
     enabled: !!mastery.enabled,
     plans: Array.isArray(mastery.plans) ? mastery.plans : [],
     runtime: mastery.runtime || {status: 'idle', message: '', updated_at: ''},
+    fast_schedule: (mastery.fast_schedule && typeof mastery.fast_schedule === 'object')
+      ? mastery.fast_schedule
+      : null,
+  };
+}
+
+function cultivationMasteryFastSchedule() {
+  var mastery = cultivationMastery();
+  var raw = mastery.fast_schedule || {};
+  var enabled = !!raw.enabled;
+  var defaultStatus = enabled ? (mastery.enabled ? 'idle' : 'disabled') : 'disabled';
+  return {
+    enabled: enabled,
+    coalesce_minutes: Number(raw.coalesce_minutes) > 0 ? Number(raw.coalesce_minutes) : 30,
+    buffer_minutes: (raw.buffer_minutes !== undefined && raw.buffer_minutes !== null && raw.buffer_minutes !== '' && Number(raw.buffer_minutes) >= 0)
+      ? Number(raw.buffer_minutes)
+      : 4,
+    max_wakes_24h: Number(raw.max_wakes_24h) > 0 ? Number(raw.max_wakes_24h) : 4,
+    max_retries: Number(raw.max_retries) > 0 ? Number(raw.max_retries) : 3,
+    max_busy_reschedules: Number(raw.max_busy_reschedules) > 0 ? Number(raw.max_busy_reschedules) : 2,
+    status: String(raw.status || defaultStatus),
+    status_label: String(raw.status_label || ''),
+    reason: String(raw.reason || ''),
+    circuit_reason: String(raw.circuit_reason || ''),
+    circuit_open_until: String(raw.circuit_open_until || ''),
+    operator_id: String(raw.operator_id || ''),
+    operator_name: String(raw.operator_name || ''),
+    skill_index: Number(raw.skill_index) || 0,
+    target_level: Number(raw.target_level) || 0,
+    step_key: String(raw.step_key || ''),
+    trainer_name: String(raw.trainer_name || ''),
+    trainer_bonus_pct: (raw.trainer_bonus_pct !== null && raw.trainer_bonus_pct !== undefined && raw.trainer_bonus_pct !== '')
+      ? Number(raw.trainer_bonus_pct)
+      : null,
+    time_source: String(raw.time_source || 'none'),
+    time_source_detail: String(raw.time_source_detail || ''),
+    estimated_finish_at: String(raw.estimated_finish_at || ''),
+    next_wake_at: String(raw.next_wake_at || ''),
+    coalesced_into_at: String(raw.coalesced_into_at || ''),
+    coalesced_into_label: String(raw.coalesced_into_label || ''),
+    deferred_until: String(raw.deferred_until || ''),
+    last_probe_at: String(raw.last_probe_at || ''),
+    last_wake_at: String(raw.last_wake_at || ''),
+    last_wake_result: String(raw.last_wake_result || ''),
+    last_wake_error: String(raw.last_wake_error || ''),
+    updated_at: String(raw.updated_at || ''),
+    wakes_24h: Math.max(0, Number(raw.wakes_24h) || 0),
+    retry_count: Math.max(0, Number(raw.retry_count) || 0),
+    busy_reschedules: Math.max(0, Number(raw.busy_reschedules) || 0),
+    skipped_step_key: String(raw.skipped_step_key || ''),
+    next_step_material_state: String(raw.next_step_material_state || 'none'),
+    next_step_label: String(raw.next_step_label || ''),
+    tracked_step_key: String(raw.tracked_step_key || ''),
+    tracked_operator_id: String(raw.tracked_operator_id || ''),
+    tracked_started_at: String(raw.tracked_started_at || ''),
+    tracked_level: Number(raw.tracked_level) || 0,
+    tracked_used_reducetime: !!raw.tracked_used_reducetime,
+    reducetime_chain_active: !!raw.reducetime_chain_active,
   };
 }
 
@@ -338,8 +431,9 @@ function cultivationScheduleFlowHtml(settings) {
   var weeklyLabel = weeklyStage
     ? ('当日周计划关卡 ' + weeklyStage)
     : '当日周计划关卡';
+  var arrow = typeof svgIcon === 'function' ? (' ' + svgIcon('arrow', 'icon icon-xs') + ' ') : ' -> ';
   if (!cfg.enabled) {
-    return '<b>当前实际执行链路：</b>培养刷取总开关未启用 ➔ 日常直接按「周计划（' + esc(weeklyLabel) + '）+ 理智药策略」运行。';
+    return '<b>当前实际执行链路：</b>培养刷取总开关未启用' + arrow + '日常直接按「周计划（' + esc(weeklyLabel) + '）+ 理智药策略」运行。';
   }
   var fallbackTarget = cfg.fallback_mode === 'stage'
     ? ('固定常驻关卡 ' + cfg.fallback_stage)
@@ -351,11 +445,11 @@ function cultivationScheduleFlowHtml(settings) {
       : '理智药档位：平时仅自然理智；02:00 临期场次自然理智不够刷培养时用临期药补齐，余下临期药转刷兜底');
   if (cfg.priority_mode === 'activity_first') {
     var actStage = wctx.is_activity_stage && weeklyStage ? weeklyStage : '当日周计划限时活动关';
-    return '<b>当前实际执行链路：</b>① 先刷 ' + esc(actStage) + ' 保底凑满 ' + esc(actItemName) + ' 阈值（' +
-      cfg.activity_threshold + '） ➔ ② 再刷当日开放的培养缺口 ➔ ③ 剩余理智与临期药回落 ' +
+    return '<b>当前实际执行链路：</b>1. 先刷 ' + esc(actStage) + ' 保底凑满 ' + esc(actItemName) + ' 阈值（' +
+      cfg.activity_threshold + '）' + arrow + '2. 再刷当日开放的培养缺口' + arrow + '3. 剩余理智与临期药回落 ' +
       esc(weeklyLabel) + '（' + esc(medDesc) + '）。';
   }
-  return '<b>当前实际执行链路：</b>① 优先刷当日开放的培养缺口 ➔ ② 目标齐备或本未开放时，剩余理智与余下临期药刷「' +
+  return '<b>当前实际执行链路：</b>1. 优先刷当日开放的培养缺口' + arrow + '2. 目标齐备或本未开放时，剩余理智与余下临期药刷「' +
     esc(fallbackTarget) + '」（' + esc(medDesc) + '）。';
 }
 
@@ -532,7 +626,7 @@ function cultivationSyncSettingsChrome() {
   var scheduleMount = document.getElementById('cultScheduleMount');
   if (button) {
     button.textContent = chrome.buttonLabel;
-    button.className = chrome.buttonClass;
+    button.className = chrome.buttonClass + ' btn-sm';
   }
   if (tag) {
     tag.textContent = chrome.settingsTag;
@@ -727,6 +821,7 @@ function cultivationOperatorScan() {
   var status = (cultivationData().snapshot_status || {}).operators || null;
   var snapshot = cultivationData().operator_snapshot || {};
   var owned = Array.isArray(snapshot.own_opers) ? snapshot.own_opers : null;
+  var allOpers = Array.isArray(snapshot.all_opers) ? snapshot.all_opers : null;
   if (status) {
     return {
       available: !!status.available,
@@ -735,6 +830,7 @@ function cultivationOperatorScan() {
       last_error: String(status.last_error || ''),
       known: true,
       owned: owned,
+      allOpers: allOpers,
     };
   }
   return {
@@ -744,6 +840,7 @@ function cultivationOperatorScan() {
     last_error: '',
     known: false,
     owned: owned,
+    allOpers: allOpers,
   };
 }
 
@@ -768,6 +865,83 @@ function cultivationInventoryScan() {
   };
 }
 
+function cultivationFormatTime(raw) {
+  var text = String(raw || '').trim();
+  if (!text) return '';
+  if (!/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(text)) {
+    return text;
+  }
+  var normalized = text
+    .replace(' ', 'T')
+    .replace(/([+-]\d{2})(\d{2})$/, '$1:$2');
+  var ms = Date.parse(normalized);
+  if (!isFinite(ms)) return text;
+  var bj = new Date(ms + 8 * 3600 * 1000);
+  var pad = function(n) { return n < 10 ? ('0' + n) : String(n); };
+  return bj.getUTCFullYear() + '-' + pad(bj.getUTCMonth() + 1) + '-' + pad(bj.getUTCDate()) +
+    ' ' + pad(bj.getUTCHours()) + ':' + pad(bj.getUTCMinutes()) + ':' + pad(bj.getUTCSeconds());
+}
+
+function cultivationParseIsoMs(raw) {
+  var text = String(raw || '').trim();
+  if (!text) return NaN;
+  if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(text)) {
+    var normalized = text
+      .replace(' ', 'T')
+      .replace(/([+-]\d{2})(\d{2})$/, '$1:$2');
+    return Date.parse(normalized);
+  }
+  if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}$/.test(text)) {
+    return Date.parse(text.replace(' ', 'T') + '+08:00');
+  }
+  return NaN;
+}
+
+function cultivationFormatTimeShort(raw, nowMs) {
+  var full = cultivationFormatTime(raw);
+  if (!full) return '';
+  var m = full.match(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}):\d{2}$/);
+  if (!m) return full;
+  var refMs = (typeof nowMs === 'number' && isFinite(nowMs)) ? nowMs : Date.now();
+  var bjNow = new Date(refMs + 8 * 3600 * 1000);
+  var pad = function(n) { return n < 10 ? ('0' + n) : String(n); };
+  var todayKey = bjNow.getUTCFullYear() + '-' + pad(bjNow.getUTCMonth() + 1) + '-' + pad(bjNow.getUTCDate());
+  if (m[1] === todayKey) return m[2];
+  return m[1].slice(5) + ' ' + m[2];
+}
+
+function cultivationFormatTimeHHMM(raw) {
+  var full = cultivationFormatTime(raw);
+  if (!full) return '';
+  var m = full.match(/(\d{2}:\d{2}):\d{2}$/);
+  return m ? m[1] : full;
+}
+
+function cultivationFormatCountdown(targetIso, mode, nowMs) {
+  var targetMs = cultivationParseIsoMs(targetIso);
+  if (!isFinite(targetMs)) return '';
+  var refMs = (typeof nowMs === 'number' && isFinite(nowMs)) ? nowMs : Date.now();
+  var diffSec = Math.floor((targetMs - refMs) / 1000);
+  if (diffSec <= 0) {
+    return mode === 'wake' ? '已到唤醒窗口，待调度巡检' : '已到预计完工时间';
+  }
+  var hrs = Math.floor(diffSec / 3600);
+  var mins = Math.floor((diffSec % 3600) / 60);
+  var secs = diffSec % 60;
+  var pad = function(n) { return n < 10 ? ('0' + n) : String(n); };
+  var hms = pad(hrs) + ':' + pad(mins) + ':' + pad(secs);
+  return mode === 'wake' ? ('距唤醒 ' + hms) : ('剩余 ' + hms);
+}
+
+function cultivationCatalogSummary() {
+  var raw = cultivationData().catalog || {};
+  var ops = raw.operators || {};
+  var count = Object.keys(ops).length;
+  var commit = String(((raw.source || {}).commit) || '').trim();
+  var shortCommit = commit ? commit.slice(0, 8) : '';
+  return {count: count, commit: commit, shortCommit: shortCommit};
+}
+
 function cultivationScanFreshness(info) {
   if (info.stale === true) return '已过期';
   if (info.stale === false) return '有效';
@@ -777,14 +951,18 @@ function cultivationScanFreshness(info) {
 function cultivationOwnedEntries(scan) {
   var catalog = cultivationCatalog().operators;
   return (scan.owned || []).map(function(entry) {
+    var inCatalog = !!catalog[entry.id];
     var meta = catalog[entry.id] || {};
-    var levels = cultivationMaxLevels(entry.id);
+    var rarity = Number(meta.rarity || entry.rarity) || 0;
+    var levels = inCatalog
+      ? cultivationMaxLevels(entry.id)
+      : (CULTIVATION_DEFAULT_MAX_LEVELS[rarity] || [50, 80, 90]);
     var elite = Number(entry.elite) || 0;
     var level = Number(entry.level) || 0;
     return {
       id: entry.id,
       name: meta.name || entry.name || entry.id,
-      rarity: Number(meta.rarity || entry.rarity) || 0,
+      rarity: rarity,
       profession: String(meta.profession || ''),
       elite: elite,
       level: level,
@@ -792,6 +970,7 @@ function cultivationOwnedEntries(scan) {
       maxed: elite >= levels.length - 1 && level >= levels[levels.length - 1],
       phaseMaxed: level >= levels[Math.min(elite, levels.length - 1)],
       owned: true,
+      inCatalog: inCatalog,
     };
   });
 }
@@ -800,7 +979,9 @@ function cultivationIndexEntries(scan) {
   var operators = cultivationCatalog().operators;
   var owned = {};
   (scan.owned || []).forEach(function(entry) { if (entry && entry.id) owned[entry.id] = entry; });
-  return Object.keys(operators).map(function(operatorId) {
+  var seen = {};
+  var entries = Object.keys(operators).map(function(operatorId) {
+    seen[operatorId] = true;
     var meta = operators[operatorId] || {};
     var own = owned[operatorId];
     var levels = cultivationMaxLevels(operatorId);
@@ -818,8 +999,34 @@ function cultivationIndexEntries(scan) {
       phaseMaxed: own ? (level >= levels[Math.min(elite, levels.length - 1)]) : false,
       owned: !!own,
       ownershipKnown: !!scan.available,
+      inCatalog: true,
     };
   });
+  var extras = [].concat(scan.owned || [], scan.allOpers || []);
+  extras.forEach(function(raw) {
+    if (!raw || !raw.id || seen[raw.id]) return;
+    seen[raw.id] = true;
+    var own = owned[raw.id] || null;
+    var rarity = Number((own && own.rarity) || raw.rarity) || 0;
+    var levels = CULTIVATION_DEFAULT_MAX_LEVELS[rarity] || [50, 80, 90];
+    var elite = own ? Number(own.elite) || 0 : null;
+    var level = own ? Number(own.level) || 0 : null;
+    entries.push({
+      id: raw.id,
+      name: String((own && own.name) || raw.name || raw.id),
+      rarity: rarity,
+      profession: '',
+      elite: elite,
+      level: level,
+      levels: levels,
+      maxed: own ? (elite >= levels.length - 1 && level >= levels[levels.length - 1]) : false,
+      phaseMaxed: own ? (level >= levels[Math.min(elite, levels.length - 1)]) : false,
+      owned: !!own,
+      ownershipKnown: !!scan.available,
+      inCatalog: false,
+    });
+  });
+  return entries;
 }
 
 function cultivationFilterEntries(entries) {
@@ -840,6 +1047,8 @@ function cultivationFilterEntries(entries) {
 
 function cultivationPickerCard(entry) {
   var tags = '';
+  var missingCatalog = entry.inCatalog === false;
+  if (missingCatalog) tags += '<span class="cult-tag">目录待更新</span>';
   if (entry.maxed) tags += '<span class="cult-tag is-ready">已满级</span>';
   if (entry.phaseMaxed && !entry.maxed) tags += '<span class="cult-tag">本阶段满级</span>';
   if (!entry.owned && entry.ownershipKnown) tags += '<span class="cult-tag">未拥有</span>';
@@ -849,15 +1058,17 @@ function cultivationPickerCard(entry) {
   var levelText = entry.elite === null
     ? '未扫描，无练度数据'
     : '精英' + entry.elite + ' ' + entry.level + '级';
-  var pickable = entry.owned || entry.ownershipKnown === false;
+  var pickable = !missingCatalog && (entry.owned || entry.ownershipKnown === false);
   var action = pickable
     ? ' onclick="cultivationPickOperator(\'' + esc(entry.id) + '\')"'
-    : ' disabled title="未拥有，无法选择"';
+    : (missingCatalog
+      ? ' disabled title="培养目录暂未收录该干员，请先点击“更新 MAA”同步最新目录"'
+      : ' disabled title="未拥有，无法选择"');
   return '<button class="cult-pick-card"' + action + '>' +
       '<div class="cult-pick-head">' +
         cultivationAvatarHtml(entry.id, entry.name) +
-        '<div><span class="cult-pick-name">' + esc(entry.name) + '</span>' + tags +
-        '<div class="cult-pick-meta">' + esc(entry.rarity + '★ · ' + cultivationProfessionLabel(entry.profession)) + '</div>' +
+        '<div class="cult-pick-info"><div class="cult-pick-title-row"><span class="cult-pick-name">' + esc(entry.name) + '</span>' + tags + '</div>' +
+        '<div class="cult-pick-meta">' + esc(entry.rarity + '星 · ' + cultivationProfessionLabel(entry.profession)) + '</div>' +
         '<div class="cult-pick-meta">' + esc(levelText) + '</div></div>' +
       '</div>' +
     '</button>';
@@ -880,7 +1091,7 @@ function cultivationPickerControls(scan) {
   var rarityOptions = ['<option value=""' + (picker.rarity ? '' : ' selected') + '>全部星级</option>'];
   [6, 5, 4, 3, 2, 1].forEach(function(rarity) {
     rarityOptions.push('<option value="' + rarity + '"' +
-      (String(picker.rarity) === String(rarity) ? ' selected' : '') + '>' + rarity + '★</option>');
+      (String(picker.rarity) === String(rarity) ? ' selected' : '') + '>' + rarity + '星</option>');
   });
   var eliteOptions = ['<option value=""' + (picker.elite === '' ? ' selected' : '') + '>全部精英阶段</option>'];
   [0, 1, 2].forEach(function(elite) {
@@ -900,12 +1111,12 @@ function cultivationPickerControls(scan) {
       '<div class="cult-field"><label>精英阶段</label>' +
         '<select id="cultElite" onchange="cultivationSetFilters({elite:this.value})">' +
         eliteOptions.join('') + '</select></div>' +
-      '<div class="cult-switch"><input type="checkbox" id="cultHideMaxed" ' +
+      '<label class="cult-switch"><input type="checkbox" id="cultHideMaxed" ' +
         (picker.hideMaxed ? 'checked' : '') +
-        ' onchange="cultivationSetFilters({hideMaxed:this.checked})"><span>隐藏已满级</span></div>' +
-      '<div class="cult-switch"><input type="checkbox" id="cultShowAll" ' +
+        ' onchange="cultivationSetFilters({hideMaxed:this.checked})"><span>隐藏已满级</span></label>' +
+      '<label class="cult-switch"><input type="checkbox" id="cultShowAll" ' +
         (picker.showAll ? 'checked' : '') +
-        ' onchange="cultivationSetFilters({showAll:this.checked})"><span>显示全图鉴（含未拥有）</span></div>' +
+        ' onchange="cultivationSetFilters({showAll:this.checked})"><span>显示全图鉴（含未拥有）</span></label>' +
     '</div>';
 }
 
@@ -1181,11 +1392,32 @@ function cultivationStageOptions(current) {
   }).join('');
 }
 
+function cultivationCatalogVersion(catalog) {
+  if (!catalog || typeof catalog !== 'object') return '';
+  var source = catalog.source && typeof catalog.source === 'object' ? catalog.source : {};
+  var commit = String(source.commit || '');
+  var generatedAt = String(catalog.generated_at || '');
+  var operators = catalog.operators && typeof catalog.operators === 'object' ? catalog.operators : {};
+  return commit + ':' + generatedAt + ':' + Object.keys(operators).length;
+}
+
 function applyCultivationPayload(payload, options) {
   var state = cultivationState();
   var preserveDraft = !!(options && options.preserveDraft);
   var keepMessages = !!(options && options.keepMessages);
-  state.data = payload || {};
+  var nextData = payload || {};
+  if (nextData.catalog && typeof nextData.catalog === 'object') {
+    state.catalog = nextData.catalog;
+    state.catalogVersion = typeof nextData.catalog_version === 'string' && nextData.catalog_version
+      ? nextData.catalog_version
+      : cultivationCatalogVersion(nextData.catalog);
+  } else if (nextData.catalog_omitted && state.catalog) {
+    nextData = Object.assign({}, nextData, {catalog: state.catalog});
+    if (typeof nextData.catalog_version === 'string' && nextData.catalog_version) {
+      state.catalogVersion = nextData.catalog_version;
+    }
+  }
+  state.data = nextData;
   state.loaded = true;
   state.loading = false;
   if (!preserveDraft) state.draft = null;
@@ -1205,16 +1437,41 @@ function applyCultivationPayload(payload, options) {
 
 // Single GET path with a sequence guard: a newer write invalidates any
 // in-flight read so a stale payload can never overwrite fresher state.
-async function cultivationFetch() {
+async function cultivationFetch(options) {
   var state = cultivationState();
   state.fetchSeq += 1;
   var seq = state.fetchSeq;
-  var response = await apiResponse('cultivation');
+  var path = 'cultivation';
+  if (options && options.poll && state.catalog && state.catalogVersion) {
+    path += '?catalog_version=' + encodeURIComponent(state.catalogVersion);
+  }
+  var response = await apiResponse(path);
   if (seq !== cultivationState().fetchSeq) return {stale: true};
   if (!response.ok || !response.data) {
     return {error: cultivationErrorText(response.data) || '读取培养数据失败'};
   }
-  return {data: response.data};
+  var data = response.data;
+  if (data.catalog_omitted && !data.catalog) {
+    if (state.catalog) {
+      data = Object.assign({}, data, {catalog: state.catalog});
+    } else {
+      var fullResponse = await apiResponse('cultivation');
+      if (seq !== cultivationState().fetchSeq) return {stale: true};
+      if (!fullResponse.ok || !fullResponse.data) {
+        return {error: cultivationErrorText(fullResponse.data) || '读取培养数据失败'};
+      }
+      data = fullResponse.data;
+    }
+  }
+  if (data.catalog && typeof data.catalog === 'object') {
+    state.catalog = data.catalog;
+    state.catalogVersion = typeof data.catalog_version === 'string' && data.catalog_version
+      ? data.catalog_version
+      : cultivationCatalogVersion(data.catalog);
+  } else if (typeof data.catalog_version === 'string' && data.catalog_version) {
+    state.catalogVersion = data.catalog_version;
+  }
+  return {data: data};
 }
 
 async function loadCultivation(options) {
@@ -1242,7 +1499,25 @@ function cultivationRenderIfVisible() {
   if (S.page !== 'cultivation') return;
   var hasScroll = typeof window !== 'undefined' && typeof window.scrollY === 'number';
   var prevScrollY = hasScroll ? window.scrollY : null;
+  var prevPickerScroll = null;
+  var prevMasteryScroll = null;
+  if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+    var opPicker = document.querySelector('#cultOperatorPickerMount .cult-picker');
+    if (opPicker && typeof opPicker.scrollTop === 'number') prevPickerScroll = opPicker.scrollTop;
+    var mPicker = document.getElementById('cultMasteryAvatarGrid');
+    if (mPicker && typeof mPicker.scrollTop === 'number') prevMasteryScroll = mPicker.scrollTop;
+  }
   render();
+  if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+    if (prevPickerScroll !== null) {
+      var nextOpPicker = document.querySelector('#cultOperatorPickerMount .cult-picker');
+      if (nextOpPicker) nextOpPicker.scrollTop = prevPickerScroll;
+    }
+    if (prevMasteryScroll !== null) {
+      var nextMPicker = document.getElementById('cultMasteryAvatarGrid');
+      if (nextMPicker) nextMPicker.scrollTop = prevMasteryScroll;
+    }
+  }
   if (prevScrollY !== null && typeof window.scrollTo === 'function') {
     try { window.scrollTo(0, prevScrollY); } catch (_) {}
   }
@@ -1281,21 +1556,73 @@ var CULTIVATION_POLL_MS = 5000;
 
 function cultivationFingerprint(data) {
   if (!data) return '';
+  var cat = data.catalog || {};
   return cultivationFingerprintValue({
     revision: data.revision,
     settings: data.settings,
     goals: data.goals,
-    mastery: data.mastery,
+    mastery: cultivationFingerprintMastery(data.mastery),
     inventory: data.inventory,
     currency: data.currency,
     red_ticket: data.red_ticket,
     runtime: data.runtime,
     plan: data.plan,
+    catalog_meta: {
+      commit: String(((cat.source || {}).commit) || ''),
+      generated_at: String(cat.generated_at || ''),
+      count: Object.keys(cat.operators || {}).length,
+    },
     snapshot_status: cultivationFingerprintSnapshotStatus(data.snapshot_status),
     operator_snapshot: data.operator_snapshot,
     weekly_context: data.weekly_context,
+    activity_agent: cultivationFingerprintActivityAgent(data.activity_agent),
     notifications: data.notifications,
   });
+}
+
+var CULTIVATION_VOLATILE_TIMING_KEYS = {
+  remaining_seconds: true,
+  finish_in_seconds: true,
+  wake_in_seconds: true,
+  countdown_seconds: true,
+  server_now: true,
+  now: true,
+};
+
+function cultivationFingerprintMastery(mastery) {
+  if (!mastery || typeof mastery !== 'object') return mastery;
+  var copy = {};
+  Object.keys(mastery).forEach(function(key) {
+    if (key === 'fast_schedule' && mastery.fast_schedule && typeof mastery.fast_schedule === 'object') {
+      var fs = {};
+      Object.keys(mastery.fast_schedule).forEach(function(fsKey) {
+        if (CULTIVATION_VOLATILE_TIMING_KEYS[fsKey]) return;
+        fs[fsKey] = mastery.fast_schedule[fsKey];
+      });
+      copy.fast_schedule = fs;
+      return;
+    }
+    copy[key] = mastery[key];
+  });
+  return copy;
+}
+
+function cultivationFingerprintActivityAgent(agent) {
+  if (!agent || typeof agent !== 'object') return agent;
+  var copy = {};
+  Object.keys(agent).forEach(function(key) {
+    if (key === 'active_event' && agent.active_event && typeof agent.active_event === 'object') {
+      var ev = {};
+      Object.keys(agent.active_event).forEach(function(evKey) {
+        if (evKey === 'remaining_seconds') return;
+        ev[evKey] = agent.active_event[evKey];
+      });
+      copy.active_event = ev;
+      return;
+    }
+    copy[key] = agent[key];
+  });
+  return copy;
 }
 
 function cultivationFingerprintSnapshotStatus(status) {
@@ -1330,10 +1657,21 @@ function cultivationFingerprintValue(value) {
 
 function cultivationCanRepaint() {
   var state = cultivationState();
+  if (typeof document !== 'undefined' && document.activeElement &&
+      typeof document.activeElement.tagName === 'string') {
+    var activeTag = document.activeElement.tagName.toUpperCase();
+    if (activeTag === 'SELECT' || activeTag === 'INPUT' || activeTag === 'TEXTAREA') {
+      var main = typeof document.getElementById === 'function' ? document.getElementById('main') : null;
+      if (!main || typeof main.contains !== 'function' || main.contains(document.activeElement)) {
+        return false;
+      }
+    }
+  }
   return !state.draft && !state.settingsDirty && !state.operatorOpen &&
     !state.balanceDirty && !state.saving && !state.settingsSaving &&
     !state.balanceSaving && !state.goalBusyId && !state.runPending &&
-    !state.masteryDraft && !state.masteryQuery && !state.masterySaving && !state.masteryBusyId;
+    !state.masteryDraft && !state.masteryQuery && !state.masterySaving && !state.masteryBusyId &&
+    !state.actAgentDirty && !state.actAgentSaving;
 }
 
 async function confirmCultivationBalance() {
@@ -1407,7 +1745,7 @@ async function cultivationPoll() {
   if (state.loading || state.saving || state.settingsSaving || state.goalBusyId || state.runPending) {
     return false;
   }
-  var result = await cultivationFetch();
+  var result = await cultivationFetch({poll: true});
   if (!result.data) return false;
   var fingerprint = cultivationFingerprint(result.data);
   var changed = fingerprint !== state.pollFingerprint;
@@ -1420,16 +1758,57 @@ async function cultivationPoll() {
   return changed;
 }
 
+var cultivationCountdownTimer = null;
+
+function cultivationTickFastCountdowns(nowMs) {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return 0;
+  var nodes = document.querySelectorAll('[data-fast-countdown][data-target-iso]');
+  if (!nodes || !nodes.length) return 0;
+  var updated = 0;
+  for (var i = 0; i < nodes.length; i += 1) {
+    var el = nodes[i];
+    if (!el) continue;
+    var iso = typeof el.getAttribute === 'function' ? el.getAttribute('data-target-iso') : '';
+    var mode = typeof el.getAttribute === 'function' ? el.getAttribute('data-fast-countdown') : 'finish';
+    if (!iso) continue;
+    var text = cultivationFormatCountdown(iso, mode, nowMs);
+    if (el.textContent !== text) {
+      el.textContent = text;
+      updated += 1;
+    }
+  }
+  return updated;
+}
+
+function cultivationStartCountdownTicker() {
+  cultivationStopCountdownTicker();
+  if (typeof setInterval !== 'function') return;
+  cultivationCountdownTimer = setInterval(function() {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (S.page !== 'cultivation' && S.page !== 'home') return;
+    cultivationTickFastCountdowns();
+  }, 1000);
+}
+
+function cultivationStopCountdownTicker() {
+  if (cultivationCountdownTimer === null) return;
+  if (typeof clearInterval === 'function') clearInterval(cultivationCountdownTimer);
+  cultivationCountdownTimer = null;
+}
+
 function cultivationStartPolling() {
   cultivationStopPolling();
+  cultivationStartCountdownTicker();
   if (typeof setInterval !== 'function') return;
   cultivationPollTimer = setInterval(cultivationPoll, CULTIVATION_POLL_MS);
 }
 
 function cultivationStopPolling() {
-  if (cultivationPollTimer === null) return;
-  if (typeof clearInterval === 'function') clearInterval(cultivationPollTimer);
-  cultivationPollTimer = null;
+  if (cultivationPollTimer !== null) {
+    if (typeof clearInterval === 'function') clearInterval(cultivationPollTimer);
+    cultivationPollTimer = null;
+  }
+  if (S.page !== 'home') cultivationStopCountdownTicker();
 }
 
 async function saveCultivationGoal() {
@@ -1728,7 +2107,6 @@ function renderCultivation() {
   var settings = cultivationNormalizeSettingsDraft(state.settingsDraft || cultivationSettings());
   var chrome = cultivationSettingsChrome(state);
   var runtime = cultivationRuntime();
-  var inventory = cultivationData().inventory || {};
   var inventoryVerified = cultivationInventoryVerified();
   var currency = cultivationCurrency();
   var redTicket = cultivationRedTicket();
@@ -1737,27 +2115,40 @@ function renderCultivation() {
   var inventoryScan = cultivationInventoryScan();
   var aggregate = cultivationAggregate();
   var goals = cultivationData().goals || [];
+  var mastery = cultivationMastery();
+  var actPayload = activityAgentPayload();
+  var actEv = actPayload && actPayload.active_event ? actPayload.active_event : null;
+  var actDec = (actPayload && actPayload.decision) || {};
+  var activeTab = state.activeTab || 'goals';
+  if (activeTab === 'activity' && !actPayload) activeTab = 'goals';
+
+  var activeGoalCount = goals.filter(function(g) { return g && !g.completed && g.enabled !== false; }).length;
+  var activeMasteryCount = mastery.plans.filter(function(p) { return p && !p.completed && p.enabled !== false; }).length;
+  var catalogInfo = cultivationCatalogSummary();
   var runtimeLabel = CULTIVATION_RUNTIME_LABELS[runtime.status] || (runtime.status || '空闲');
   var runtimeLine = '运行状态：' + runtimeLabel +
     (runtime.message ? ' · ' + runtime.message : '') +
-    (runtime.updated_at ? ' · 更新于 ' + runtime.updated_at : '');
+    (runtime.updated_at ? ' · 更新于 ' + cultivationFormatTime(runtime.updated_at) : '');
   var operatorLine = operatorScan.available
-    ? '干员扫描时间：' + (operatorScan.scanned_at || '未知') + ' · ' + cultivationScanFreshness(operatorScan) +
+    ? '干员扫描时间：' + (cultivationFormatTime(operatorScan.scanned_at) || '未知') + ' · ' + cultivationScanFreshness(operatorScan) +
       (operatorScan.last_error ? '（上次扫描失败）' : '')
     : '干员扫描：未做干员扫描（请手动执行一次）';
   var inventoryLine = inventoryScan.available
-    ? '库存识别时间：' + (inventoryScan.scanned_at || '未识别') + ' · ' + cultivationScanFreshness(inventoryScan) +
+    ? '库存识别时间：' + (cultivationFormatTime(inventoryScan.scanned_at) || '未识别') + ' · ' + cultivationScanFreshness(inventoryScan) +
       (inventoryScan.last_error ? '（上次识别失败）' : '')
-    : '库存未确认 · 上次识别时间：' + (inventoryScan.scanned_at || '无') + '（旧快照，仅供参考）';
+    : '库存未确认 · 上次识别时间：' + (cultivationFormatTime(inventoryScan.scanned_at) || '无') + '（旧快照，仅供参考）';
+  var catalogLine = catalogInfo.count > 0
+    ? ('培养目录：' + catalogInfo.count + ' 名干员' + (catalogInfo.shortCommit ? ('（' + catalogInfo.shortCommit + '）') : ''))
+    : '';
   var currencyLine = currency.available
     ? '龙门币余额（余额来源：' + cultivationCurrencySourceLabel(currency) + '）：' + currency.balance +
-      (currency.confirmed_at ? '（确认于 ' + currency.confirmed_at + '）' : '') +
+      (currency.confirmed_at ? '（确认于 ' + cultivationFormatTime(currency.confirmed_at) + '）' : '') +
       ' · 源石补货等可能花钱的操作及手动培养后，需重新确认'
     : '龙门币余额未知（余额来源：未知；请先识别仓库确认龙门币余额；手动填写仅作临时校正），暂不按缺口自动刷钱（仍会执行你指定的备用关卡）';
   var redTicketLine = redTicket
     ? (redTicket.available
-      ? ('<br>' + esc('采购凭证（红票）库存：' + redTicket.balance + ' 张（缺芯片助剂时每 90 红票自动换 1 份，红票不足时按 AP-5 自动刷取）'))
-      : ('<br>' + esc('采购凭证（红票）库存：待识别仓库确认')))
+      ? ('采购凭证（红票）库存：' + redTicket.balance + ' 张（缺芯片助剂时每 90 红票自动换 1 份，红票不足时按 AP-5 自动刷取）')
+      : '采购凭证（红票）库存：待识别仓库确认')
     : '';
 
   var goalCards = goals.map(function(goal, index) {
@@ -1773,79 +2164,104 @@ function renderCultivation() {
       ? '当前理智药档位为“严格禁药”：培养与兜底全程只消耗自然理智，不吃理智药、不使用源石。'
       : '当前理智药档位为“仅临期清药”：平时只消耗自然理智，仅在理智药临期场次自动清药，全程不使用源石。');
 
-  return '<section class="card"><div class="section-title">干员培养目标</div>' +
-    '<div class="cult-toolbar">' +
-      '<div class="cult-field"><label>启用培养刷取</label>' +
-        '<div class="cult-switch"><input type="checkbox" id="cultEnabled" ' + (settings.enabled ? 'checked' : '') +
-        ' onchange="cultivationSetSettings({enabled:this.checked})">' +
-        '<span>保存启用后，日常优先刷培养缺口；齐料或本未开放时刷下方备用关卡。关闭后按周计划执行。</span></div>' +
-        '<span class="cult-tag" id="cultSettingsDirtyTag"' + chrome.settingsTagAttr + '>' +
-          esc(chrome.settingsTag) + '</span></div>' +
-      '<div class="cult-field"><label>自动推进精英化</label>' +
-        '<div class="cult-switch"><input type="checkbox" id="cultAutoElite" ' + (settings.auto_elite ? 'checked' : '') +
-        ' onchange="cultivationSetSettings({auto_elite:this.checked})">' +
-        '<span>保存启用后，阶段材料齐备且库存/干员已复核时，随日常收尾自动升满前置等级并晋升至精英1/精英2（含红票买芯片助剂、制造站造双芯片并还原产线、加工站递归合成）。</span></div></div>' +
-      '<div class="cult-field"><label>龙门币余额（临时校正）</label>' +
-        '<div class="cult-actions" style="margin-top:0">' +
-          '<input id="cultBalance" type="text" inputmode="numeric" style="min-width:150px" value="' +
-            esc(cultivationBalanceInputValue()) + '" placeholder="未知" ' +
-            'oninput="cultivationSetBalance(this.value)">' +
-          '<button class="btn" onclick="confirmCultivationBalance()" ' +
-            (state.balanceSaving ? 'disabled' : '') + '>确认余额</button>' +
-        '</div>' +
-        '<span class="cult-note">成功仓库识别会覆盖此处的临时校正。</span>' +
-        '<span class="cult-tag" id="cultBalanceDirtyTag"' + chrome.balanceTagAttr + '>' +
-          esc(chrome.balanceTag) + '</span></div>' +
-      '<div class="cult-field"><label>设置</label><div class="cult-actions">' +
-        '<button class="' + chrome.buttonClass + '" id="cultSettingsSave" onclick="saveCultivationSettings()" ' +
-        (state.settingsSaving ? 'disabled' : '') + '>' + esc(chrome.buttonLabel) + '</button>' +
-        '<button class="btn" onclick="refreshCultivation()" ' + (state.loading ? 'disabled' : '') +
-        '>刷新状态</button>' +
-      '</div>' +
-      '<div class="cult-note" id="cultSettingsNote"' + chrome.settingsNoteAttr + '>' +
-        '开关（含自动推进精英化）或备用关卡改动尚未保存；保存目标不会一并保存设置。</div></div>' +
-      '<div class="cult-field"><label>运行</label><div class="cult-actions">' +
-        '<button class="btn" onclick="startCultivationRun(\'scan\')" ' + (state.runPending ? 'disabled' : '') +
-        '>库存识别</button>' +
-        '<button class="btn btn-p" onclick="startCultivationRun(\'run\')" ' + (state.runPending ? 'disabled' : '') +
-        '>立即运行</button>' +
-        '<button class="btn" id="cultEliteRunBtn" title="' + esc(eliteRunTitle) + '" onclick="startCultivationEliteRun()" ' +
-        ((state.runPending || !readyEliteCount) ? 'disabled' : '') +
-        '>⚡ 立即精英化' + (readyEliteCount > 0 ? '（' + readyEliteCount + '）' : '') + '</button>' +
-      '</div>' +
-      '<div class="cult-note">开始前复核实际练度和库存，按最新缺口刷取；任务结束刷新。“⚡ 立即精英化”仅推进已齐料的精英阶段并在下一阶段缺料处自动停下。</div></div>' +
-    '</div>' +
-    '<div id="cultScheduleMount">' + renderCultivationScheduleWaterfall(settings) + '</div>' +
-    '<div class="cult-note" style="margin-top:12px">' + esc(runtimeLine) + '<br>' + esc(operatorLine) + '<br>' + esc(inventoryLine) +
-      ' · 备用关卡：目标关卡未开放或目标已齐备时，使用备用关卡。<br>' + esc(currencyLine) + redTicketLine + '</div>' +
-    (state.error ? '<div class="cult-error">' + esc(state.error) + '</div>' : '') +
-    (state.notice ? '<div class="cult-result">' + esc(state.notice) + '</div>' : '') +
+  var actBadge = actEv
+    ? (actDec.selected_stage || actEv.prefix || '进行中')
+    : '空闲';
+
+  var warningsHtml = '' +
     (inventoryVerified ? '' :
-      '<div class="cult-warn"><b>库存未确认</b>：下面的缺口和齐料判断来自上一次库存快照，不能作为齐料依据。' +
-        '请先点“库存识别”，识别完成后再看缺口与通知。</div>') +
+      '<div class="cult-warn"><b>库存未确认</b>：下面的缺口和齐料判断来自上一次库存快照，不能作为齐料依据。请先点“库存识别”，识别完成后再看缺口与通知。</div>') +
     (!operatorScan.available ?
-      '<div class="cult-warn"><b>尚未进行干员扫描</b>：可以先从全图鉴添加目标；开始刷取前会先复核实际练度与库存，' +
-        '不拥有或未确认的目标不会盲刷。</div>' : '') +
+      '<div class="cult-warn"><b>尚未进行干员扫描</b>：可以先从全图鉴添加目标；开始刷取前会先复核实际练度与库存，不拥有或未确认的目标不会盲刷。</div>' : '') +
     (operatorScan.available && operatorScan.stale === true ?
       '<div class="cult-warn">干员扫描已过期：开始刷取前会重新复核实际练度，已达到目标的目标会自动标记完成。</div>' : '') +
     (currency.available ? '' :
-      '<div class="cult-warn"><b>龙门币余额未知</b>：请先识别仓库确认龙门币；手动填写只作临时校正，下一次成功仓库识别会覆盖。' +
-        '确认之前不会按缺口自动刷钱——该限制只针对缺口规划，仍会执行你指定的备用关卡。' +
-        '资源齐料判断与齐料通知需要可信的仓库余额；目标已实际达成的通知不受余额影响。' +
-        '源石补货等可能花钱的操作及手动培养后，请重新识别仓库。</div>') +
-    '<div class="cult-warn">原料齐全不等同于已经升级。' + medicinePolicyBanner +
-      (settings.auto_elite
-        ? '当前已开启“自动推进精英化”：已复核齐料的精英阶段会自动升满前置等级、完成红票换助剂/制造站双芯片/加工站合成并晋升（晋升后停在新阶段 1 级）；仅最终目标阶段高于 1 级的收尾等级（如精2 1级→60级）才需要你手动在游戏内完成。'
-        : '当前未开启“自动推进精英化”：刷齐下位原料后不会自动合成或晋升，合成与升级仍需要你手动在游戏内完成（也可勾选上方“自动推进精英化”保存启用）。') +
+      '<div class="cult-warn"><b>龙门币余额未知</b>：请先识别仓库确认龙门币；手动填写只作临时校正，下一次成功仓库识别会覆盖。确认之前不会按缺口自动刷钱——该限制只针对缺口规划，仍会执行你指定的备用关卡。资源齐料判断与齐料通知需要可信的仓库余额；目标已实际达成的通知不受余额影响。源石补货等可能花钱的操作及手动培养后，请重新识别仓库。</div>');
+
+  return '<section class="cult-console">' +
+    '<div class="control-strip cult-master-strip">' +
+      '<div class="control-group">' +
+        '<label class="cult-switch-inline"><input type="checkbox" id="cultEnabled" ' + (settings.enabled ? 'checked' : '') +
+          ' onchange="cultivationSetSettings({enabled:this.checked})"><span>启用培养刷取</span></label>' +
+        '<span class="cult-tag" id="cultSettingsDirtyTag"' + chrome.settingsTagAttr + '>' + esc(chrome.settingsTag) + '</span>' +
+        '<label class="cult-switch-inline"><input type="checkbox" id="cultAutoElite" ' + (settings.auto_elite ? 'checked' : '') +
+          ' onchange="cultivationSetSettings({auto_elite:this.checked})"><span>自动推进精英化</span></label>' +
+        '<div class="cult-balance-inline">' +
+          '<label for="cultBalance">龙门币</label>' +
+          '<input id="cultBalance" type="text" inputmode="numeric" value="' + esc(cultivationBalanceInputValue()) +
+            '" placeholder="未知" oninput="cultivationSetBalance(this.value)">' +
+          '<button type="button" class="btn btn-sm btn-s" onclick="confirmCultivationBalance()" ' +
+            (state.balanceSaving ? 'disabled' : '') + '>确认余额</button>' +
+          '<span class="cult-tag" id="cultBalanceDirtyTag"' + chrome.balanceTagAttr + '>' + esc(chrome.balanceTag) + '</span>' +
+        '</div>' +
+      '</div>' +
+      '<div class="control-group">' +
+        '<button type="button" class="' + chrome.buttonClass + ' btn-sm" id="cultSettingsSave" onclick="saveCultivationSettings()" ' +
+          (state.settingsSaving ? 'disabled' : '') + '>' + esc(chrome.buttonLabel) + '</button>' +
+        '<button type="button" class="btn btn-sm btn-s" onclick="refreshCultivation()" ' + (state.loading ? 'disabled' : '') + '>刷新状态</button>' +
+        '<button type="button" class="btn btn-sm btn-s" onclick="startCultivationRun(\'scan\')" ' + (state.runPending ? 'disabled' : '') + '>库存识别</button>' +
+        '<button type="button" class="btn btn-sm btn-p" onclick="startCultivationRun(\'run\')" ' + (state.runPending ? 'disabled' : '') + '>立即运行</button>' +
+        '<button type="button" class="btn btn-sm btn-s" id="cultEliteRunBtn" title="' + esc(eliteRunTitle) + '" onclick="startCultivationEliteRun()" ' +
+          ((state.runPending || !readyEliteCount) ? 'disabled' : '') +
+          '>立即精英化' + (readyEliteCount > 0 ? '（' + readyEliteCount + '）' : '') + '</button>' +
+      '</div>' +
     '</div>' +
-    '<div class="cult-grid" style="margin-top:18px">' +
-      '<div class="cult-card">' + renderCultivationDraft() + '</div>' +
-      '<div class="cult-card">' + renderCultivationPlan(aggregate) + '</div>' +
+    '<div class="cult-note cult-dirty-bar" id="cultSettingsNote"' + chrome.settingsNoteAttr + '>' +
+      '开关（含自动推进精英化）或备用关卡改动尚未保存；保存目标不会一并保存设置。</div>' +
+    '<div class="cult-telemetry-bar">' +
+      '<span>' + esc(runtimeLine) + '</span>' +
+      '<span>' + esc(operatorLine) + '</span>' +
+      '<span>' + esc(inventoryLine) + '</span>' +
+      (catalogLine ? ('<span class="mono">' + esc(catalogLine) + '</span>') : '') +
+      (redTicket && redTicket.available ? ('<span class="mono">红票 ' + redTicket.balance + '</span>') : '') +
     '</div>' +
-    '<div class="cult-card" style="margin-top:18px"><div class="cult-section-title">目标列表（按优先级顺序 · 可自由排序）</div>' +
-      (goalCards || '<div class="cult-empty">还没有培养目标，先在上方选择干员。</div>') +
-    '</div></section>' +
-    renderCultivationMasteryWindow();
+    (state.error ? '<div class="cult-error" style="margin:10px 24px 0">' + esc(state.error) + '</div>' : '') +
+    (state.notice ? '<div class="cult-result" style="margin:10px 24px 0">' + esc(state.notice) + '</div>' : '') +
+    (warningsHtml ? '<div class="cult-warnings-stack">' + warningsHtml + '</div>' : '') +
+    '<details class="cult-policy-details">' +
+      '<summary>培养策略、余额来源与理智药规则说明</summary>' +
+      '<div class="cult-policy-body">' +
+        '<p>' + esc(currencyLine) + (redTicketLine ? ' · ' + esc(redTicketLine) : '') + '</p>' +
+        '<p>保存启用后，日常优先刷培养缺口；齐料或本未开放时刷下方备用关卡。关闭后按周计划执行。开始前复核实际练度和库存，按最新缺口刷取；任务结束刷新。</p>' +
+        '<p>原料齐全不等同于已经升级。' + esc(medicinePolicyBanner) +
+        (settings.auto_elite
+          ? '当前已开启“自动推进精英化”：已复核齐料的精英阶段会自动升满前置等级、完成红票换助剂/制造站双芯片/加工站合成并晋升（晋升后停在新阶段 1 级）；仅最终目标阶段高于 1 级的收尾等级（如精2 1级→60级）才需要你手动在游戏内完成。'
+          : '当前未开启“自动推进精英化”：刷齐下位原料后不会自动合成或晋升，合成与升级仍需要你手动在游戏内完成（也可勾选上方“自动推进精英化”保存启用）。') +
+        ' 备用关卡：目标关卡未开放或目标已齐备时，使用备用关卡。成功仓库识别会覆盖此处的临时校正。“立即精英化”仅推进已齐料的精英阶段并在下一阶段缺料处自动停下。</p></div>' +
+    '</details>' +
+    '<div class="tabs cult-subtabs" role="tablist">' +
+      '<button type="button" role="tab" id="cultTabBtn_goals" class="tab' + (activeTab === 'goals' ? ' is-active' : '') +
+        '" aria-selected="' + (activeTab === 'goals' ? 'true' : 'false') + '" onclick="cultivationSetTab(\'goals\')">' +
+        '干员培养目标 <span class="tab-count">' + activeGoalCount + '</span></button>' +
+      (actPayload ? (
+        '<button type="button" role="tab" id="cultTabBtn_activity" class="tab' + (activeTab === 'activity' ? ' is-active' : '') +
+          '" aria-selected="' + (activeTab === 'activity' ? 'true' : 'false') + '" onclick="cultivationSetTab(\'activity\')">' +
+          '活动代理与搬店 <span class="tab-count">' + esc(actBadge) + '</span></button>'
+      ) : '') +
+      '<button type="button" role="tab" id="cultTabBtn_mastery" class="tab' + (activeTab === 'mastery' ? ' is-active' : '') +
+        '" aria-selected="' + (activeTab === 'mastery' ? 'true' : 'false') + '" onclick="cultivationSetTab(\'mastery\')">' +
+        '技能专精升级 <span class="tab-count">' + activeMasteryCount + '</span></button>' +
+    '</div>' +
+    '<div id="cultTabPanel_goals" class="cult-tab-panel' + (activeTab === 'goals' ? ' is-active' : '') + '">' +
+      '<div class="cult-sched-flow cult-sched-summary-strip">' + cultivationScheduleFlowHtml(settings) + '</div>' +
+      '<div class="cult-card cult-goals-pane"><div class="cult-section-title">目标列表（按优先级顺序 · 可自由排序）</div>' +
+        (goalCards || '<div class="cult-empty">还没有培养目标，先在下方选择干员。</div>') +
+      '</div>' +
+      '<div class="cult-grid">' +
+        '<div class="cult-card">' + renderCultivationDraft() + '</div>' +
+        '<div class="cult-card">' + renderCultivationPlan(aggregate) + '</div>' +
+      '</div>' +
+      '<div id="cultScheduleMount">' + renderCultivationScheduleWaterfall(settings) + '</div>' +
+    '</div>' +
+    (actPayload ? (
+      '<div id="cultTabPanel_activity" class="cult-tab-panel' + (activeTab === 'activity' ? ' is-active' : '') + '">' +
+        renderActivityAgentWindow() +
+      '</div>'
+    ) : '') +
+    '<div id="cultTabPanel_mastery" class="cult-tab-panel' + (activeTab === 'mastery' ? ' is-active' : '') + '">' +
+      renderCultivationMasteryWindow() +
+    '</div>' +
+  '</section>';
 }
 
 function renderCultivationDraft() {
@@ -1874,7 +2290,7 @@ function renderCultivationDraft() {
       '保存后按新目标接续。</div>'
     : '';
   var snapshotNote = draft.from_snapshot && draft.snapshot_at
-    ? '已带入 ' + esc(draft.snapshot_at) + ' 的干员扫描结果'
+    ? '已带入 ' + esc(cultivationFormatTime(draft.snapshot_at)) + ' 的干员扫描结果'
     : '未带入扫描结果，请手动填写当前练度';
   return '<div class="cult-section-title">' + (draft.id ? '编辑目标' : '新增目标') +
       ' · ' + esc(draft.operator_name ||
@@ -1961,7 +2377,7 @@ function renderCultivationGoalDirectMaterials(planEntry) {
     if (directMiss > 0) {
       items.push({
         kind: 'lack',
-        html: '<span class="cult-lack-pill">❌ ' + esc(name) + ' ×' + need + '（缺 ' + directMiss + '）</span>',
+        html: '<span class="cult-lack-pill">' + esc(name) + ' ×' + need + '（缺 ' + directMiss + '）</span>',
       });
       return;
     }
@@ -1972,13 +2388,13 @@ function renderCultivationGoalDirectMaterials(planEntry) {
       if (exMiss.length > 0) {
         items.push({
           kind: 'lack',
-          html: '<span class="cult-lack-pill">❌ ' + esc(name) + ' ×' + need +
+          html: '<span class="cult-lack-pill">' + esc(name) + ' ×' + need +
             '（缺下位：' + esc(exMiss.join('、')) + '）</span>',
         });
       } else {
         items.push({
           kind: 'craft',
-          html: '<span class="cult-craft-pill">🔧 ' + esc(name) + ' ×' + need +
+          html: '<span class="cult-craft-pill">' + esc(name) + ' ×' + need +
             '（现成 ' + exStock + ' + 红票可换 ' + exQty + ' · 红票兑换后充足）</span>',
         });
       }
@@ -1992,13 +2408,13 @@ function renderCultivationGoalDirectMaterials(planEntry) {
       if (missSubs.length > 0) {
         items.push({
           kind: 'lack',
-          html: '<span class="cult-lack-pill">❌ ' + esc(name) + ' ×' + need +
+          html: '<span class="cult-lack-pill">' + esc(name) + ' ×' + need +
             '（缺下位：' + esc(missSubs.join('、')) + (hasEx ? '；芯片助剂已由红票覆盖' : '') + '）</span>',
         });
       } else {
         items.push({
           kind: 'craft',
-          html: '<span class="cult-craft-pill">🔧 ' + esc(name) + ' ×' + need +
+          html: '<span class="cult-craft-pill">' + esc(name) + ' ×' + need +
             '（现成 ' + haveStock + ' + 可合 ' + craftQty + (hasEx ? ' · 含红票换助剂' : '') + ' · 合成后充足）</span>',
         });
       }
@@ -2006,7 +2422,7 @@ function renderCultivationGoalDirectMaterials(planEntry) {
     }
     items.push({
       kind: 'ok',
-      html: '<span class="cult-ok-pill">✅ ' + esc(name) + ' ×' + need + '（现成充足）</span>',
+      html: '<span class="cult-ok-pill">' + esc(name) + ' ×' + need + '（现成充足）</span>',
     });
   });
   if (!items.length) return '';
@@ -2023,14 +2439,14 @@ function renderCultivationGoalPhaseBar(goal, promo) {
   var verifiedReady = Number(promo.verified_ready_elite) || 0;
   var badges = [];
   if (curElite >= 1 && tgtElite >= 2) {
-    badges.push('<span class="cult-ok-pill">✅ 精英1 已达成</span>');
+    badges.push('<span class="cult-ok-pill">精英1 已达成</span>');
   }
   promo.phases.forEach(function(ph) {
     if (!ph || !ph.elite) return;
     var el = Number(ph.elite);
     if (ph.ready) {
       var readyNote = verifiedReady >= el ? '已复核齐料，可自动晋升' : '库存齐料（待干员扫描确认）';
-      badges.push('<span class="cult-ok-pill">✅ 精英' + el + '：' + esc(readyNote) + '</span>');
+      badges.push('<span class="cult-ok-pill">精英' + el + '：' + esc(readyNote) + '</span>');
       return;
     }
     var missMap = ph.missing || {};
@@ -2044,7 +2460,7 @@ function renderCultivationGoalPhaseBar(goal, promo) {
     }).filter(Boolean);
     var detail = missParts.length ? ('缺 ' + missParts.join('、')) : '材料/余额待确认';
     if (exParts.length) detail += '；' + exParts.join('、');
-    badges.push('<span class="cult-lack-pill">❌ 精英' + el + '：' + esc(detail) + '</span>');
+    badges.push('<span class="cult-lack-pill">精英' + el + '：' + esc(detail) + '</span>');
   });
   if (!badges.length) return '';
   return '<div class="cult-goal-meta">分阶段进度：' + badges.join(' ') + '</div>';
@@ -2071,32 +2487,32 @@ function renderCultivationGoal(goal, index, totalCount) {
     (crafts.ready && !goal.completed && cultivationInventoryVerified()
       ? '<span class="cult-tag is-ready">' + (crafts.items.length ? '材料已齐 · 合成后充足' : '材料已齐') + '</span>' : '') +
     (canAutoPromote
-      ? '<span class="cult-tag is-craft">⚡ 可自动晋升至' + esc(cultivationEliteName(verifiedReadyElite)) + '</span>' : '');
+      ? '<span class="cult-tag is-craft">可自动晋升至' + esc(cultivationEliteName(verifiedReadyElite)) + '</span>' : '');
   var eliteStatusLine = (!goal.completed && goal.elite_status_label)
     ? '<div class="cult-goal-meta">精英化进度：' + esc(goal.elite_status_label) +
-      (goal.last_elite_at ? '（' + esc(goal.last_elite_at) + '）' : '') + '</div>'
+      (goal.last_elite_at ? '（' + esc(cultivationFormatTime(goal.last_elite_at)) + '）' : '') + '</div>'
     : '';
   var phaseBarLine = renderCultivationGoalPhaseBar(goal, promo);
   var curEliteNum = Number(goal.current_elite) || 0;
   var tgtEliteNum = Number(goal.target_elite) || 0;
   var readyMissingText = autoElite
     ? (tgtEliteNum > curEliteNum
-      ? ('✅ 无材料缺口（原料齐备，兑换/合成后充足，待自动精英化' +
+      ? ('无材料缺口（原料齐备，兑换/合成后充足，待自动精英化' +
          (Number(goal.target_level) > 1 ? '；晋升后收尾等级需手动升级' : '') + '）')
-      : '✅ 无材料缺口（精英已达成，经验/龙门币齐备，待手动升级）')
-    : '✅ 无材料缺口（原料齐备，合成后充足，待手动合成/培养）';
+      : '无材料缺口（精英已达成，经验/龙门币齐备，待手动升级）')
+    : '无材料缺口（原料齐备，合成后充足，待手动合成/培养）';
   var missingLine = goal.completed
     ? '无需处理'
     : !cultivationInventoryVerified()
       ? '库存待确认'
       : missing.length
         ? missing.map(function(entry) {
-            return '<span class="cult-lack-pill">❌ 缺 ' + esc(entry.name) + ' ×' + entry.count + '</span>';
+            return '<span class="cult-lack-pill">缺 ' + esc(entry.name) + ' ×' + entry.count + '</span>';
           }).join(' ')
         : (planEntry && planEntry.status === 'ready'
           ? '<span class="cult-ok-pill">' + readyMissingText + '</span>'
           : planEntry && planEntry.status === 'blocked'
-            ? '<span class="cult-lack-pill">⚠️ 存在人工或其他获取阻塞</span>'
+            ? '<span class="cult-lack-pill">存在人工或其他获取阻塞</span>'
             : '暂未计算缺口');
   var directMaterialsLine = (!goal.completed && cultivationInventoryVerified())
     ? renderCultivationGoalDirectMaterials(planEntry)
@@ -2122,19 +2538,19 @@ function renderCultivationGoal(goal, index, totalCount) {
   var topDisabled = (busy || index === 0) ? ' disabled' : '';
   var upDisabled = (busy || index === 0) ? ' disabled' : '';
   var downDisabled = (busy || index >= total - 1) ? ' disabled' : '';
-  var actions = '<button class="btn" title="置顶最高优先级" onclick="setCultivationGoalState(\'' + esc(goal.id) + '\', {move:\'top\'})"' + topDisabled + '>⏫ 置顶</button>' +
-    '<button class="btn" title="上移一位" onclick="setCultivationGoalState(\'' + esc(goal.id) + '\', {move:\'up\'})"' + upDisabled + '>⬆️ 上移</button>' +
-    '<button class="btn" title="下移一位" onclick="setCultivationGoalState(\'' + esc(goal.id) + '\', {move:\'down\'})"' + downDisabled + '>⬇️ 下移</button>' +
-    '<button class="btn" onclick="cultivationEditGoal(\'' + esc(goal.id) + '\')"' + busy + '>编辑目标</button>';
+  var actions = '<button type="button" class="btn btn-sm btn-s" title="置顶最高优先级" onclick="setCultivationGoalState(\'' + esc(goal.id) + '\', {move:\'top\'})"' + topDisabled + '>置顶</button>' +
+    '<button type="button" class="btn btn-sm btn-s" title="上移一位" onclick="setCultivationGoalState(\'' + esc(goal.id) + '\', {move:\'up\'})"' + upDisabled + '>上移</button>' +
+    '<button type="button" class="btn btn-sm btn-s" title="下移一位" onclick="setCultivationGoalState(\'' + esc(goal.id) + '\', {move:\'down\'})"' + downDisabled + '>下移</button>' +
+    '<button type="button" class="btn btn-sm btn-s" onclick="cultivationEditGoal(\'' + esc(goal.id) + '\')"' + busy + '>编辑目标</button>';
   if (goal.completed) {
     // No blind resume: the service rejects current >= target, so the goal must
     // be edited to a higher target instead.
     actions += '';
   } else {
     actions += goal.enabled === false
-      ? '<button class="btn" onclick="setCultivationGoalState(\'' + esc(goal.id) + '\', {enabled:true})"' + busy + '>恢复</button>'
-      : '<button class="btn" onclick="setCultivationGoalState(\'' + esc(goal.id) + '\', {enabled:false})"' + busy + '>暂停</button>';
-    actions += '<button class="btn" onclick="setCultivationGoalState(\'' + esc(goal.id) + '\', {completed:true})"' + busy + '>完成</button>';
+      ? '<button type="button" class="btn btn-sm btn-s" onclick="setCultivationGoalState(\'' + esc(goal.id) + '\', {enabled:true})"' + busy + '>恢复</button>'
+      : '<button type="button" class="btn btn-sm btn-s" onclick="setCultivationGoalState(\'' + esc(goal.id) + '\', {enabled:false})"' + busy + '>暂停</button>';
+    actions += '<button type="button" class="btn btn-sm btn-s" onclick="setCultivationGoalState(\'' + esc(goal.id) + '\', {completed:true})"' + busy + '>完成</button>';
   }
   return '<div class="' + classes + '">' +
     '<div class="cult-goal-head"><div>' +
@@ -2157,11 +2573,11 @@ function renderCultivationGoal(goal, index, totalCount) {
 function renderCultivationPlan(aggregate) {
   var autoElite = cultivationEffectiveAutoElite();
   var readyPillText = autoElite
-    ? '✅ 无材料缺口，下位原料齐备（兑换/合成后充足），将随日常收尾或点击“⚡ 立即精英化”自动完成阶段晋升（最终收尾等级需手动升级）。'
-    : '✅ 无材料缺口，下位原料齐备（合成后充足），等待手动合成并培养。';
+    ? '无材料缺口，下位原料齐备（兑换/合成后充足），将随日常收尾或点击“立即精英化”自动完成阶段晋升（最终收尾等级需手动升级）。'
+    : '无材料缺口，下位原料齐备（合成后充足），等待手动合成并培养。';
   var missing = aggregate.missing.length
     ? '<ul class="cult-list">' + aggregate.missing.map(function(entry) {
-        return '<li><span class="cult-lack-pill">❌ 缺 ' + esc(entry.name) + ' ×' + entry.count + '</span></li>';
+        return '<li><span class="cult-lack-pill">缺 ' + esc(entry.name) + ' ×' + entry.count + '</span></li>';
       }).join('') + '</ul>'
     : !cultivationInventoryVerified()
       ? '<div class="cult-note">库存未确认，暂不能判定缺口。</div>'
@@ -2172,7 +2588,7 @@ function renderCultivationPlan(aggregate) {
           : '<div class="cult-note">无材料缺口。</div>';
   var crafts = aggregate.crafts.length
     ? '<ul class="cult-list">' + aggregate.crafts.map(function(entry) {
-        return '<li><span class="cult-craft-pill">🔧 ' + esc(entry.name) + ' ×' + entry.count + '</span></li>';
+        return '<li><span class="cult-craft-pill">' + esc(entry.name) + ' ×' + entry.count + '</span></li>';
       }).join('') + '</ul>'
     : '<div class="cult-note">' + (autoElite ? '无需额外兑换或合成。' : '暂不需要手动合成。') + '</div>';
   var blocked = cultivationBlockedHtml(aggregate.blocked, '无法自动获取，暂不能自动刷取：');
@@ -2184,7 +2600,7 @@ function renderCultivationPlan(aggregate) {
     ? '库存未确认，暂不能判定原料是否齐备；请先做一次库存识别。'
     : (aggregate.ready
       ? (autoElite
-        ? '当前目标原料已齐：可晋升精英阶段将自动执行（也可点击上方“⚡ 立即精英化”），仅最终收尾等级需手动升级。'
+        ? '当前目标原料已齐：可晋升精英阶段将自动执行（也可点击上方“立即精英化”），仅最终收尾等级需手动升级。'
         : '当前目标原料已齐，等待你在游戏内手动合成并培养。')
       : (autoElite
         ? '仍有材料缺口；已齐料的前置精英阶段可先行自动晋升，剩余缺口刷齐后会通过 Telegram 通知你。'
@@ -2202,6 +2618,7 @@ function bindCultivationEvents() {
   var state = cultivationState();
   // Also self-heals if the page was opened before the navigation hook existed.
   cultivationStartPolling();
+  cultivationTickFastCountdowns();
   var targetId = state.activeSearchId || (state.operatorOpen ? 'cultOperatorSearch' : '');
   if (targetId && document && typeof document.getElementById === 'function') {
     var input = document.getElementById(targetId);
@@ -2261,7 +2678,7 @@ function cultivationSyncMasteryDraftForOperator(draft, operatorId, resetSkillsWh
 function cultivationMasteryPickOperator(operatorId) {
   var state = cultivationState();
   var pickedId = String(operatorId || '');
-  if (!pickedId) return null;
+  if (!pickedId || !cultivationOperatorEntry(pickedId)) return null;
   if (!state.masteryDraft) {
     return cultivationOpenMasteryDraft(pickedId);
   }
@@ -2274,8 +2691,13 @@ function cultivationMasteryPickOperator(operatorId) {
 
 function cultivationOpenMasteryDraft(operatorId) {
   var state = cultivationState();
-  var candidates = cultivationMasteryOperatorCandidates();
+  var candidates = cultivationMasteryOperatorCandidates().filter(function(c) {
+    return c.inCatalog !== false;
+  });
   var pickedId = String(operatorId || '');
+  if (pickedId && !cultivationOperatorEntry(pickedId)) {
+    pickedId = '';
+  }
   if (!pickedId && candidates.length) {
     var firstUnqueued = candidates.find(function(c) { return !c.masteryPlan || c.masteryPlan.completed; });
     pickedId = (firstUnqueued || candidates[0]).id;
@@ -2370,7 +2792,9 @@ function cultivationSetMasterySearch(query) {
   var state = cultivationState();
   state.masteryQuery = String(query || '');
   state.activeSearchId = state.masteryQuery.trim() ? 'cultMasterySearch' : '';
-  var candidates = cultivationMasteryOperatorCandidates();
+  var candidates = cultivationMasteryOperatorCandidates().filter(function(c) {
+    return c.inCatalog !== false;
+  });
   if (state.masteryDraft && candidates.length) {
     var exists = candidates.some(function(item) { return item.id === state.masteryDraft.operator_id; });
     if (!exists) cultivationSyncMasteryDraftForOperator(state.masteryDraft, candidates[0].id, !!state.masteryDraft.id);
@@ -2384,7 +2808,9 @@ function cultivationSetMasteryFilters(patch) {
     picker[key] = patch[key];
   });
   var state = cultivationState();
-  var candidates = cultivationMasteryOperatorCandidates();
+  var candidates = cultivationMasteryOperatorCandidates().filter(function(c) {
+    return c.inCatalog !== false;
+  });
   if (state.masteryDraft && candidates.length) {
     var exists = candidates.some(function(item) { return item.id === state.masteryDraft.operator_id; });
     if (!exists) cultivationSyncMasteryDraftForOperator(state.masteryDraft, candidates[0].id, !!state.masteryDraft.id);
@@ -2459,6 +2885,7 @@ function cultivationMasteryOperatorCandidates() {
       rarity: rarity,
       profession: profession,
       owned: owned,
+      inCatalog: !!operators[operatorId],
       elite: snap ? Number(snap.elite) : null,
       level: snap ? Number(snap.level) : null,
       masteryPlan: masteryPlan,
@@ -2816,11 +3243,11 @@ function renderCultivationMasteryPredictionBox(pred) {
     return '<div class="cult-mat-box">暂未收录该干员的详细专精材料表（仍可直接提交由 MaaCore 在游戏内自动识别并合成）。</div>';
   }
   if (pred.status === 'satisfied') {
-    return '<div class="cult-mat-box is-ok"><b>✅ 所选技能已达到目标专精等级</b></div>';
+    return '<div class="cult-mat-box is-ok"><b class="txt-ok">所选技能已达到目标专精等级</b></div>';
   }
   var invScan = cultivationInventoryScan();
   var invNote = invScan.available
-    ? '（基于 ' + esc(invScan.scanned_at || '最近') + ' 仓库库存预测）'
+    ? '（基于 ' + esc(cultivationFormatTime(invScan.scanned_at) || '最近') + ' 仓库库存预测）'
     : '（当前尚未识别仓库，按 0 库存预测；请先点击上方“库存识别”）';
   var okCount = 0;
   var craftCount = 0;
@@ -2834,17 +3261,17 @@ function renderCultivationMasteryPredictionBox(pred) {
   var boxClass = pred.status === 'ready' ? 'cult-mat-box is-ok'
     : (pred.status === 'craftable' ? 'cult-mat-box is-craft' : 'cult-mat-box is-lack');
   var headline = pred.status === 'ready'
-    ? '<span style="color:#2eb67d;font-size:13.5px"><b>✅ 库存材料充足（全部 ' + okCount + ' 项现成够用，无需合成，可直接进训练室专精）</b></span> ' + invNote
+    ? '<span class="cult-mat-headline txt-ok"><b>库存材料充足（全部 ' + okCount + ' 项现成够用，无需合成，可直接进训练室专精）</b></span> ' + invNote
     : (pred.status === 'craftable'
-      ? '<span style="color:#38bdf8;font-size:13.5px"><b>🔧 库存够合成 · 合成后全部充足！</b></span>' +
-        '<span>（现成充足 <b>' + okCount + '</b> 项 + <b style="color:#38bdf8">合成后充足 ' + craftCount + ' 项</b>，无需刷图，可由 OperProgress 在加工站自动递归合成）</span> ' + invNote
-      : '<span style="color:#ff6b6b;font-size:13.5px"><b>🚨 ⚠️ 材料不足提醒：算上加工站下位合成后，仍有 ' + lackCount + ' 项专精材料不足（已标红置顶）</b></span> ' + invNote);
+      ? '<span class="cult-mat-headline txt-craft"><b>库存够合成 · 合成后全部充足</b></span>' +
+        '<span>（现成充足 <b>' + okCount + '</b> 项 + <b class="txt-craft">合成后充足 ' + craftCount + ' 项</b>，无需刷图，可由 OperProgress 在加工站自动递归合成）</span> ' + invNote
+      : '<span class="cult-mat-headline txt-lack"><b>材料不足提醒：算上加工站下位合成后，仍有 ' + lackCount + ' 项专精材料不足（已标红置顶）</b></span> ' + invNote);
 
   var missingBannerHtml = pred.missing.length
-    ? '<div style="margin-top:8px;padding:7px 10px;border-radius:7px;background:rgba(229,72,77,.16);border:1px solid #e5484d">' +
-        '<b style="color:#ff6b6b">需先刷取补充的基础/下位材料：</b>' +
+    ? '<div class="cult-mat-missing-bar">' +
+        '<b class="txt-lack">需先刷取补充的基础/下位材料：</b>' +
         pred.missing.map(function(m) {
-          return '<span class="cult-lack-pill">❌ 缺 ' + esc(m.name) + ' ×' + m.count + '</span>';
+          return '<span class="cult-lack-pill">缺 ' + esc(m.name) + ' ×' + m.count + '</span>';
         }).join('') +
       '</div>'
     : '';
@@ -2853,13 +3280,13 @@ function renderCultivationMasteryPredictionBox(pred) {
     if (item.status === 'insufficient') {
       var haveTotal = item.stockUsed + item.crafted;
       var missSubsLine = (item.missingSubs && item.missingSubs.length)
-        ? '<div class="cult-mat-item-lack" style="margin-top:2px">⚠️ 缺下位原料：' + item.missingSubs.map(function(m) {
+        ? '<div class="cult-mat-item-lack" style="margin-top:2px">缺下位原料：' + item.missingSubs.map(function(m) {
             return '<span class="cult-lack-pill">缺 ' + esc(m.name) + ' ×' + m.count + '</span>';
           }).join('') + '</div>'
         : '';
       return '<div class="cult-mat-item is-lack">' +
         '<div class="cult-mat-item-head">' +
-          '<span style="color:#ff6b6b">❌ ' + esc(item.name) + ' ×' + item.need + '</span>' +
+          '<span class="txt-lack">' + esc(item.name) + ' ×' + item.need + '</span>' +
           '<span class="cult-mat-badge is-lack">合成后仍缺 ' + item.shortfall + '</span>' +
         '</div>' +
         '<div class="cult-mat-item-lack">仓库现成 ' + item.stockUsed + '（直缺 ' + item.rem + '）· 下位可合 +' + item.crafted +
@@ -2870,35 +3297,35 @@ function renderCultivationMasteryPredictionBox(pred) {
     if (item.status === 'craftable') {
       return '<div class="cult-mat-item is-craft">' +
         '<div class="cult-mat-item-head">' +
-          '<span>🔧 ' + esc(item.name) + ' ×' + item.need + '</span>' +
+          '<span>' + esc(item.name) + ' ×' + item.need + '</span>' +
           '<span class="cult-mat-badge is-craft">合成后充足</span>' +
         '</div>' +
-        '<div class="cult-mat-item-sub">仓库现成 <b>' + item.stockUsed + '</b>（<span style="color:#ff8b8b;font-weight:600">直缺 ' + item.rem + '</span>）→ ' +
-          '<b style="color:#2eb67d">可合成 +' + item.crafted + '（✅ 合成后充足 ' + item.need + '/' + item.need + '）</b></div>' +
+        '<div class="cult-mat-item-sub">仓库现成 <b>' + item.stockUsed + '</b>（<span class="txt-lack">直缺 ' + item.rem + '</span>）→ ' +
+          '<b class="txt-ok">可合成 +' + item.crafted + '（合成后充足 ' + item.need + '/' + item.need + '）</b></div>' +
         (item.inputsText ? '<div class="cult-mat-item-sub">合成消耗：' + esc(item.inputsText) + '</div>' : '') +
-        (item.subCraftsText ? '<div class="cult-mat-item-sub" style="color:#38bdf8">↳ 含下位递归合成：' + esc(item.subCraftsText) + '（下位均充足）</div>' : '') +
+        (item.subCraftsText ? '<div class="cult-mat-item-sub txt-craft">' + (typeof svgIcon === 'function' ? svgIcon('branch', 'icon icon-xs') + ' ' : '') + '含下位递归合成：' + esc(item.subCraftsText) + '（下位均充足）</div>' : '') +
       '</div>';
     }
     return '<div class="cult-mat-item is-ok">' +
       '<div class="cult-mat-item-head">' +
-        '<span>✅ ' + esc(item.name) + ' ×' + item.need + '</span>' +
+        '<span>' + esc(item.name) + ' ×' + item.need + '</span>' +
         '<span class="cult-mat-badge is-ok">现成充足</span>' +
       '</div>' +
-      '<div class="cult-mat-item-sub">仓库现成 <b style="color:#2eb67d">' + item.stock + '</b> / 需 ' + item.need +
+      '<div class="cult-mat-item-sub">仓库现成 <b class="txt-ok">' + item.stock + '</b> / 需 ' + item.need +
         '（无需合成，余 ' + Math.max(0, item.stock - item.need) + '）</div>' +
     '</div>';
   }).join('') + '</div>';
 
   var stepBarHtml = (pred.steps && pred.steps.length)
-    ? '<div class="cult-step-bar"><span style="color:var(--text-muted);font-weight:600">分阶可用性预测：</span>' +
+    ? '<div class="cult-step-bar"><span class="cult-step-label">分阶可用性预测：</span>' +
       pred.steps.map(function(st) {
         if (st.status === 'insufficient') {
-          return '<span class="cult-lack-pill">❌ ' + esc(st.label) + '：缺 ' + esc(st.lackText) + '</span>';
+          return '<span class="cult-lack-pill">' + esc(st.label) + '：缺 ' + esc(st.lackText) + '</span>';
         }
         if (st.status === 'craftable') {
-          return '<span class="cult-craft-pill">🔧 ' + esc(st.label) + '：合成后充足</span>';
+          return '<span class="cult-craft-pill">' + esc(st.label) + '：合成后充足</span>';
         }
-        return '<span class="cult-ok-pill">✅ ' + esc(st.label) + '：现成充足</span>';
+        return '<span class="cult-ok-pill">' + esc(st.label) + '：现成充足</span>';
       }).join('') + '</div>'
     : '';
 
@@ -2937,9 +3364,91 @@ async function saveCultivationMasterySettings(enabled) {
       return false;
     }
     applyCultivationPayload(readData, {preserveDraft: true, keepMessages: true});
+    state.pollFingerprint = cultivationFingerprint(readData);
     state.masteryNotice = enabled
       ? '已开启随日常收尾自动推进技能专精'
       : '已关闭随日常收尾自动推进技能专精';
+    return true;
+  } finally {
+    state.masterySaving = false;
+    cultivationRenderIfVisible();
+  }
+}
+
+async function saveCultivationMasteryFastSettings(fastEnabled) {
+  var state = cultivationState();
+  if (state.masterySaving) return false;
+  state.masterySaving = true;
+  state.masteryError = '';
+  state.masteryNotice = '';
+  state.fetchSeq += 1;
+  cultivationRenderIfVisible();
+  try {
+    var response = await apiResponse('cultivation/mastery-settings', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        fast_enabled: !!fastEnabled,
+        revision: (state.data || {}).revision,
+      }),
+    });
+    if (!response.ok) {
+      state.masteryError = cultivationErrorText(response.data) || '快速专精设置保存失败';
+      return false;
+    }
+    var readData = await cultivationReadBack();
+    var savedFs = readData && readData.mastery && readData.mastery.fast_schedule;
+    if (!readData || !readData.mastery || !savedFs || !!savedFs.enabled !== !!fastEnabled) {
+      state.masteryError = '快速专精设置保存后读回不一致，请刷新重试';
+      return false;
+    }
+    applyCultivationPayload(readData, {preserveDraft: true, keepMessages: true});
+    state.pollFingerprint = cultivationFingerprint(readData);
+    state.masteryNotice = fastEnabled
+      ? (readData.mastery.enabled
+        ? '已开启快速专精自动续训（已按当前进度完成排期）'
+        : '已保存快速专精开关（需同时开启上方「自动推进开关」才能生效）')
+      : '已关闭快速专精自动续训（已解除待唤醒排期）';
+    return true;
+  } finally {
+    state.masterySaving = false;
+    cultivationRenderIfVisible();
+  }
+}
+
+async function runCultivationMasteryScheduleAction(action) {
+  var state = cultivationState();
+  if (state.masterySaving || state.masteryBusyId) return false;
+  if (action !== 'cancel' && action !== 'replan') return false;
+  state.masterySaving = true;
+  state.masteryError = '';
+  state.masteryNotice = '';
+  state.fetchSeq += 1;
+  cultivationRenderIfVisible();
+  try {
+    var response = await apiResponse('cultivation/mastery-schedule', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        action: action,
+        revision: (state.data || {}).revision,
+      }),
+    });
+    if (!response.ok || (response.data && response.data.ok === false)) {
+      state.masteryError = cultivationErrorText(response.data) ||
+        (action === 'cancel' ? '跳过本次唤醒失败' : '重新排期失败');
+      return false;
+    }
+    var readData = await cultivationReadBack();
+    if (!readData || !readData.mastery) {
+      state.masteryError = '排期状态读回失败，请刷新确认';
+      return false;
+    }
+    applyCultivationPayload(readData, {preserveDraft: true, keepMessages: true});
+    state.pollFingerprint = cultivationFingerprint(readData);
+    state.masteryNotice = action === 'cancel'
+      ? '已跳过本次快速专精唤醒（不影响后续常规日常与下阶排期）'
+      : '已重新计算快速专精排期';
     return true;
   } finally {
     state.masterySaving = false;
@@ -2957,6 +3466,11 @@ async function saveCultivationMasteryPlan() {
   }) : [0, 0, 0];
   if (!draft.operator_id) {
     state.masteryError = '请选择需要专精的干员';
+    cultivationRenderIfVisible();
+    return false;
+  }
+  if (!cultivationOperatorEntry(draft.operator_id)) {
+    state.masteryError = '培养目录暂未收录该干员，请先点击“更新 MAA”同步最新目录';
     cultivationRenderIfVisible();
     return false;
   }
@@ -3105,26 +3619,32 @@ function renderCultivationMasteryAvatarGrid(candidates) {
       var levelText = entry.owned
         ? ('精英' + entry.elite + ' ' + entry.level + '级')
         : '图鉴未拥有';
-      var badge = entry.elite === 2
-        ? '<span class="cult-tag is-ready">精二</span>'
-        : (entry.owned ? '<span class="cult-tag">已拥有</span>' : '<span class="cult-tag">图鉴</span>');
+      var badge = entry.inCatalog === false
+        ? '<span class="cult-tag">目录待更新</span>'
+        : (entry.elite === 2
+          ? '<span class="cult-tag is-ready">精二</span>'
+          : (entry.owned ? '<span class="cult-tag">已拥有</span>' : '<span class="cult-tag">图鉴</span>'));
       var planBadge = '';
       if (entry.masteryPlan && !entry.masteryPlan.completed) {
         if (entry.masteryPlan.isTraining) {
-          planBadge = '<span class="cult-tag is-craft">🔥 专精中 #' + (entry.masteryPlan.queueIndex + 1) + '</span>';
+          planBadge = '<span class="cult-tag is-craft">专精中 #' + (entry.masteryPlan.queueIndex + 1) + '</span>';
         } else if (!entry.masteryPlan.enabled) {
-          planBadge = '<span class="cult-tag">⏸️ 队列 #' + (entry.masteryPlan.queueIndex + 1) + '</span>';
+          planBadge = '<span class="cult-tag">暂停队列 #' + (entry.masteryPlan.queueIndex + 1) + '</span>';
         } else {
-          planBadge = '<span class="cult-tag is-craft">📋 队列 #' + (entry.masteryPlan.queueIndex + 1) + '</span>';
+          planBadge = '<span class="cult-tag is-craft">队列 #' + (entry.masteryPlan.queueIndex + 1) + '</span>';
         }
       } else if (entry.masteryPlan && entry.masteryPlan.completed) {
-        planBadge = '<span class="cult-tag is-ready">✅ 已专精</span>';
+        planBadge = '<span class="cult-tag is-ready">已专精</span>';
       }
-      return '<button type="button" class="' + cls + '" onclick="cultivationMasteryPickOperator(\'' + esc(entry.id) + '\')">' +
+      var missingCatalog = entry.inCatalog === false;
+      var actionAttr = missingCatalog
+        ? ' disabled title="培养目录暂未收录该干员，请先点击“更新 MAA”同步最新目录"'
+        : ' onclick="cultivationMasteryPickOperator(\'' + esc(entry.id) + '\')"';
+      return '<button type="button" class="' + cls + '"' + actionAttr + '>' +
         '<div class="cult-pick-head">' +
           cultivationAvatarHtml(entry.id, entry.name) +
-          '<div><span class="cult-pick-name">' + esc(entry.name) + '</span>' + badge + planBadge +
-          '<div class="cult-pick-meta">' + esc(entry.rarity + '★ · ' + cultivationProfessionLabel(entry.profession)) + '</div>' +
+          '<div class="cult-pick-info"><div class="cult-pick-title-row"><span class="cult-pick-name">' + esc(entry.name) + '</span>' + badge + planBadge + '</div>' +
+          '<div class="cult-pick-meta">' + esc(entry.rarity + '星 · ' + cultivationProfessionLabel(entry.profession)) + '</div>' +
           '<div class="cult-pick-meta">' + esc(levelText) + '</div></div>' +
         '</div>' +
       '</button>';
@@ -3144,7 +3664,7 @@ function renderCultivationMasteryFilterBar() {
   var rarityOpts = ['<option value=""' + (picker.rarity ? '' : ' selected') + '>全部星级</option>'];
   [6, 5, 4].forEach(function(r) {
     rarityOpts.push('<option value="' + r + '"' +
-      (String(picker.rarity) === String(r) ? ' selected' : '') + '>' + r + '★</option>');
+      (String(picker.rarity) === String(r) ? ' selected' : '') + '>' + r + '星</option>');
   });
   return '<div class="cult-toolbar" style="margin-top:10px">' +
     '<div class="cult-field"><label>筛选干员名称 / 职业</label>' +
@@ -3157,27 +3677,56 @@ function renderCultivationMasteryFilterBar() {
       '<select id="cultMasteryRarity" onchange="cultivationSetMasteryFilters({rarity:this.value})">' +
       rarityOpts.join('') + '</select></div>' +
     (scan.available ? (
-      '<div class="cult-switch"><input type="checkbox" id="cultMasteryOwnedOnly" ' +
+      '<label class="cult-switch"><input type="checkbox" id="cultMasteryOwnedOnly" ' +
       (picker.ownedOnly ? 'checked' : '') +
       ' onchange="cultivationSetMasteryFilters({ownedOnly:this.checked})"><span>只看已拥有干员（' +
-      (scan.owned ? scan.owned.length : 0) + ' 名）</span></div>'
+      (scan.owned ? scan.owned.length : 0) + ' 名）</span></label>'
     ) : '') +
   '</div>';
 }
 
+function cultivationMasteryWaitingElite(operatorId) {
+  var opId = String(operatorId || '');
+  if (!opId) return {waiting: false, elite: null, promotingNow: false};
+  var scan = cultivationOperatorScan();
+  if (!scan.available || scan.stale === true) {
+    return {waiting: false, elite: null, promotingNow: false};
+  }
+  var snap = cultivationSnapshotEntry(opId);
+  if (!snap || typeof snap.elite !== 'number') {
+    return {waiting: false, elite: null, promotingNow: false};
+  }
+  var curElite = Number(snap.elite) || 0;
+  if (curElite >= 2) {
+    return {waiting: false, elite: curElite, promotingNow: false};
+  }
+  var settings = cultivationSettings();
+  var promotingNow = false;
+  if (settings.enabled && settings.auto_elite) {
+    promotingNow = cultivationReadyEliteGoals().some(function(goal) {
+      if (!goal || goal.operator_id !== opId) return false;
+      var entry = cultivationPlanGoalEntry(goal.id);
+      var promo = entry && entry.promotion;
+      return !!(promo && Number(promo.verified_ready_elite) === 2);
+    });
+  }
+  return {waiting: true, elite: curElite, promotingNow: promotingNow};
+}
+
 function renderCultivationMasteryDraftForm(draft, precomputedCandidates) {
   var state = cultivationState();
-  var candidates = Array.isArray(precomputedCandidates) ? precomputedCandidates : cultivationMasteryOperatorCandidates();
+  var rawCandidates = Array.isArray(precomputedCandidates) ? precomputedCandidates : cultivationMasteryOperatorCandidates();
+  var candidates = rawCandidates.filter(function(entry) { return entry && entry.inCatalog !== false; });
   var opOptions = candidates.map(function(entry) {
     var prefix = '';
     if (entry.masteryPlan && !entry.masteryPlan.completed) {
       prefix = entry.masteryPlan.isTraining
-        ? ('[🔥 专精中 #' + (entry.masteryPlan.queueIndex + 1) + '] ')
-        : ('[📋 队列 #' + (entry.masteryPlan.queueIndex + 1) + '] ');
+        ? ('[专精中 #' + (entry.masteryPlan.queueIndex + 1) + '] ')
+        : ('[队列 #' + (entry.masteryPlan.queueIndex + 1) + '] ');
     }
     var suffix = entry.owned
       ? '（已拥有 · 精英' + entry.elite + ' ' + entry.level + '级）'
-      : '（图鉴 · ' + entry.rarity + '★）';
+      : '（图鉴 · ' + entry.rarity + '星）';
     return '<option value="' + esc(entry.id) + '"' +
       (entry.id === draft.operator_id ? ' selected' : '') + '>' +
       esc(prefix + entry.name + ' · ' + cultivationProfessionLabel(entry.profession) + suffix) + '</option>';
@@ -3200,6 +3749,11 @@ function renderCultivationMasteryDraftForm(draft, precomputedCandidates) {
       opts + '</select></div>';
   }).join('');
   var opName = opMeta.name || cultivationOperatorName(draft.operator_id, null);
+  var draftWait = cultivationMasteryWaitingElite(draft.operator_id);
+  var draftWaitHtml = draftWait.waiting
+    ? '<div class="cult-note" style="margin-top:8px">当前练度为精英 ' + draftWait.elite +
+      '：可直接保存入队，日常收尾将自动等待精英 2 后再无缝衔接升 7 级与专精（不空跑、不提前消耗材料）。</div>'
+    : '';
   var pred = cultivationPredictMasteryMaterials(
     draft.operator_id,
     draft.skill_mastery || [0, 0, 3],
@@ -3207,7 +3761,7 @@ function renderCultivationMasteryDraftForm(draft, precomputedCandidates) {
     null
   );
 
-  return '<div class="cult-card" style="margin-top:14px">' +
+  return '<div class="cult-subpane">' +
     '<div class="cult-pick-head" style="margin-bottom:8px">' +
       (draft.operator_id ? cultivationAvatarHtml(draft.operator_id, opName) : '') +
       '<div class="cult-section-title" style="margin-bottom:0">' +
@@ -3221,11 +3775,12 @@ function renderCultivationMasteryDraftForm(draft, precomputedCandidates) {
         opOptions + '</select></div>' +
       skillSelects +
       '<div class="cult-field"><label>前置普通技能</label>' +
-        '<div class="cult-switch"><input type="checkbox" id="cultMasteryAutoLv7" ' +
+        '<label class="cult-switch"><input type="checkbox" id="cultMasteryAutoLv7" ' +
         (draft.auto_skill_level_7 !== false ? 'checked' : '') +
         ' onchange="cultivationMasteryDraftField(\'auto_skill_level_7\', this.checked)">' +
-        '<span>未满 7 级时先自动升至普通技能 7 级</span></div></div>' +
+        '<span>未满 7 级时先自动升至普通技能 7 级</span></label></div>' +
     '</div>' +
+    draftWaitHtml +
     '<div id="cultMasteryPredictionMount">' + renderCultivationMasteryPredictionBox(pred) + '</div>' +
     '<div class="cult-actions" style="margin-top:12px">' +
       '<button class="btn btn-p" id="cultMasterySaveBtn" onclick="saveCultivationMasteryPlan()" ' +
@@ -3254,9 +3809,21 @@ function renderCultivationMasteryPlanRow(plan, index, sharedPool, totalCount) {
   var isTraining = !plan.completed && plan.enabled !== false && (
     plan.status === 'training' || Number(plan.training_skill) > 0
   );
+  var waitElite = (!plan.completed && plan.enabled !== false)
+    ? cultivationMasteryWaitingElite(plan.operator_id)
+    : {waiting: false, elite: null, promotingNow: false};
   var statusLabel = plan.completed ? '已完成'
-    : (plan.enabled === false ? '已暂停' : (plan.status_label || '待执行'));
-  var tagClass = 'cult-tag' + (plan.completed ? ' is-ready' : (isTraining ? ' is-craft' : ''));
+    : (plan.enabled === false ? '已暂停'
+      : (waitElite.waiting
+        ? (waitElite.promotingNow ? '待本轮精二衔接' : ('等待精二（当前精' + waitElite.elite + '）'))
+        : (plan.status_label || '待执行')));
+  var tagClass = 'cult-tag' + (plan.completed ? ' is-ready' : ((isTraining || waitElite.promotingNow) ? ' is-craft' : ''));
+  var waitEliteLine = waitElite.waiting
+    ? '<div class="cult-goal-meta">' + (waitElite.promotingNow
+        ? '精英 2 材料已齐：下次自动执行将先晋升精英 2，并在同轮自动衔接升 7 级与专精。'
+        : '精二门禁：当前未达精英 2，日常收尾自动跳过（不空跑报错、不提前在精一消耗材料升 7 级）；精二后自动衔接（手动精二请先点「库存识别」）。') +
+      '</div>'
+    : '';
   var trainingLine = (!plan.completed && Number(plan.training_skill) > 0)
     ? '<div class="cult-goal-meta">训练室进度：正在训练 ' + Number(plan.training_skill) +
       ' 技能 → 专精 ' + Number(plan.training_level || 1) + '（训练倒计时结束后再次执行即可确认达标）</div>'
@@ -3273,29 +3840,30 @@ function renderCultivationMasteryPlanRow(plan, index, sharedPool, totalCount) {
   var topDisabled = (busyAttr || index === 0) ? ' disabled' : '';
   var upDisabled = (busyAttr || index === 0) ? ' disabled' : '';
   var downDisabled = (busyAttr || index >= total - 1) ? ' disabled' : '';
-  var actions = '<button class="btn" title="置顶最高优先级" onclick="setCultivationMasteryPlanState(\'' + esc(plan.id) + '\', {move:\'top\'})"' + topDisabled + '>⏫ 置顶</button>' +
-    '<button class="btn" title="上移一位" onclick="setCultivationMasteryPlanState(\'' + esc(plan.id) + '\', {move:\'up\'})"' + upDisabled + '>⬆️ 上移</button>' +
-    '<button class="btn" title="下移一位" onclick="setCultivationMasteryPlanState(\'' + esc(plan.id) + '\', {move:\'down\'})"' + downDisabled + '>⬇️ 下移</button>' +
-    '<button class="btn" onclick="cultivationEditMasteryPlan(\'' + esc(plan.id) + '\')"' + busyAttr + '>编辑</button>';
+  var actions = '<button type="button" class="btn btn-sm btn-s" title="置顶最高优先级" onclick="setCultivationMasteryPlanState(\'' + esc(plan.id) + '\', {move:\'top\'})"' + topDisabled + '>置顶</button>' +
+    '<button type="button" class="btn btn-sm btn-s" title="上移一位" onclick="setCultivationMasteryPlanState(\'' + esc(plan.id) + '\', {move:\'up\'})"' + upDisabled + '>上移</button>' +
+    '<button type="button" class="btn btn-sm btn-s" title="下移一位" onclick="setCultivationMasteryPlanState(\'' + esc(plan.id) + '\', {move:\'down\'})"' + downDisabled + '>下移</button>' +
+    '<button type="button" class="btn btn-sm btn-s" onclick="cultivationEditMasteryPlan(\'' + esc(plan.id) + '\')"' + busyAttr + '>编辑</button>';
   if (!plan.completed) {
     actions += plan.enabled === false
-      ? '<button class="btn" onclick="setCultivationMasteryPlanState(\'' + esc(plan.id) + '\', {enabled:true})"' + busyAttr + '>恢复</button>'
-      : '<button class="btn" onclick="setCultivationMasteryPlanState(\'' + esc(plan.id) + '\', {enabled:false})"' + busyAttr + '>暂停</button>';
-    actions += '<button class="btn" onclick="setCultivationMasteryPlanState(\'' + esc(plan.id) + '\', {completed:true})"' + busyAttr + '>完成</button>';
+      ? '<button type="button" class="btn btn-sm btn-s" onclick="setCultivationMasteryPlanState(\'' + esc(plan.id) + '\', {enabled:true})"' + busyAttr + '>恢复</button>'
+      : '<button type="button" class="btn btn-sm btn-s" onclick="setCultivationMasteryPlanState(\'' + esc(plan.id) + '\', {enabled:false})"' + busyAttr + '>暂停</button>';
+    actions += '<button type="button" class="btn btn-sm btn-s" onclick="setCultivationMasteryPlanState(\'' + esc(plan.id) + '\', {completed:true})"' + busyAttr + '>完成</button>';
   }
-  actions += '<button class="btn" onclick="setCultivationMasteryPlanState(\'' + esc(plan.id) + '\', {delete:true})"' + busyAttr + '>删除</button>';
+  actions += '<button type="button" class="btn btn-sm btn-s" onclick="setCultivationMasteryPlanState(\'' + esc(plan.id) + '\', {delete:true})"' + busyAttr + '>删除</button>';
 
   return '<div class="cult-goal' + (plan.completed ? ' is-completed' : '') + '">' +
     '<div class="cult-goal-head"><div style="width:100%">' +
       '<div class="cult-pick-head">' +
         cultivationAvatarHtml(plan.operator_id, name) +
         '<div><div class="cult-goal-name">' + (index + 1) + '. ' + esc(name) +
-          '<span class="' + tagClass + '">' + (isTraining ? '🔥 ' : '') + esc(statusLabel) + '</span></div>' +
+          '<span class="' + tagClass + '">' + esc(statusLabel) + '</span></div>' +
         '<div class="cult-goal-meta">目标专精：' + esc(targetParts.join(' · ') || '无') +
           ' · 已确认进度：' + esc(currentParts.join(' · ') || '待首次执行') + '</div>' +
         '<div class="cult-goal-meta">策略：' + esc(lv7Note) +
-          (plan.last_run_at ? ' · 最近执行：' + esc(plan.last_run_at) : '') + '</div></div>' +
+          (plan.last_run_at ? ' · 最近执行：' + esc(cultivationFormatTime(plan.last_run_at)) : '') + '</div></div>' +
       '</div>' +
+      waitEliteLine +
       trainingLine +
       predHtml +
     '</div></div>' +
@@ -3303,35 +3871,289 @@ function renderCultivationMasteryPlanRow(plan, index, sharedPool, totalCount) {
   '</div>';
 }
 
+var CULTIVATION_FAST_CIRCUIT_LABELS = {
+  busy_reschedule_cap: '训练室繁忙重试已达上限，顺延至下次常规日常',
+  daily_wake_cap: '24 小时独立唤醒次数已达上限，顺延至下次常规日常',
+  startup_failed: '启动自检未通过，已熔断保护，待下次常规日常恢复',
+  server_maintenance: '检测到服务器维护，已暂停唤醒，待下次常规日常恢复',
+  run_error: '上次独立唤醒执行异常，已熔断保护，待下次常规日常恢复',
+};
+
+var CULTIVATION_FAST_NEXT_MAT_LABELS = {
+  ready: '下阶材料现成充足',
+  craftable: '下阶材料加工站可合成',
+  unknown: '仓库快照待复核（允许按计划唤醒）',
+  insufficient: '下阶材料不足（已自动停表，待常规日常刷齐）',
+  none: '当前为最后一步（交由常规日常顺带收尾）',
+};
+
+function cultivationMasteryFastStatusMeta(fs, mastery) {
+  var st = String((fs && fs.status) || 'disabled');
+  var coalescedTime = cultivationFormatTimeHHMM(fs && fs.coalesced_into_at);
+  if (st === 'armed') {
+    return {label: '待唤醒', badgeCls: 'primary', shortCode: 'ARMED'};
+  }
+  if (st === 'coalesced') {
+    var mergeLabel = coalescedTime
+      ? ('已合并至 ' + coalescedTime + ' 常规任务')
+      : (fs.coalesced_into_label ? ('已合并至 ' + fs.coalesced_into_label) : '已合并至常规任务');
+    return {label: mergeLabel, badgeCls: 'ok', shortCode: 'MERGED'};
+  }
+  if (st === 'running') {
+    return {label: '唤醒执行中', badgeCls: 'primary', shortCode: 'RUNNING'};
+  }
+  if (st === 'lock_deferred') {
+    return {label: '锁忙顺延', badgeCls: 'warn', shortCode: 'DEFERRED'};
+  }
+  if (st === 'circuit_open') {
+    return {label: '熔断保护中', badgeCls: 'err', shortCode: 'TRIPPED'};
+  }
+  if (st === 'skipped') {
+    return {label: '已跳过本次唤醒', badgeCls: 'warn', shortCode: 'SKIPPED'};
+  }
+  if (st === 'completed' || st === 'idle') {
+    return {label: '已完成或停表', badgeCls: '', shortCode: 'IDLE'};
+  }
+  if (fs && fs.enabled && mastery && !mastery.enabled) {
+    return {label: '需先开启自动专精', badgeCls: 'warn', shortCode: 'GATED'};
+  }
+  return {label: '未启用', badgeCls: '', shortCode: 'OFF'};
+}
+
+function cultivationMasteryFastTimeSourceMeta(fs) {
+  var src = String((fs && fs.time_source) || 'none');
+  if (src === 'ocr') return {label: '实测倒计时', tagCls: 'is-ready'};
+  if (src === 'formula') return {label: '公式估算', tagCls: 'is-warn'};
+  return {label: '暂无计时', tagCls: ''};
+}
+
+function renderCultivationMasteryFastPanel(mastery) {
+  var state = cultivationState();
+  var fs = cultivationMasteryFastSchedule();
+  var statusMeta = cultivationMasteryFastStatusMeta(fs, mastery);
+  var srcMeta = cultivationMasteryFastTimeSourceMeta(fs);
+  var activeTraining = (mastery.plans || []).find(function(p) {
+    return p && !p.completed && p.enabled !== false && (p.status === 'training' || Number(p.training_skill) > 0);
+  }) || null;
+
+  var opId = fs.operator_id || (activeTraining ? String(activeTraining.operator_id || '') : '');
+  var opName = fs.operator_name || (opId ? cultivationOperatorName(opId, activeTraining) : '');
+  var skillIndex = fs.skill_index || (activeTraining ? Number(activeTraining.training_skill) || 0 : 0);
+  var targetLevel = fs.target_level || (activeTraining ? Number(activeTraining.training_level) || 0 : 0);
+
+  var targetHeadline = opName
+    ? (esc(opName) + (skillIndex > 0 ? (' · ' + skillIndex + '技能') : '') +
+      (targetLevel > 0 ? (' ' + cultivationMasterySkillLabel(targetLevel)) : ''))
+    : '暂无进行中专精训练';
+
+  var trainerBits = [];
+  if (fs.trainer_name) {
+    var bonusSuffix = (typeof fs.trainer_bonus_pct === 'number' && isFinite(fs.trainer_bonus_pct))
+      ? ('（+' + fs.trainer_bonus_pct + '%）')
+      : '';
+    trainerBits.push('协助者：' + fs.trainer_name + bonusSuffix);
+  }
+  if (fs.time_source_detail) trainerBits.push(fs.time_source_detail);
+  var targetSub = trainerBits.length
+    ? trainerBits.join(' · ')
+    : (fs.time_source === 'ocr'
+      ? '来自 Infrast(Training) 实测识别'
+      : (fs.time_source === 'formula'
+        ? '按预期 Top-1 精二协助者真实速度折算'
+        : '待下次专精执行或重新排期后更新'));
+
+  var finishTimeStr = cultivationFormatTime(fs.estimated_finish_at);
+  var finishMain = finishTimeStr ? ('<span class="mono">' + esc(finishTimeStr) + '</span>') : '—';
+  var finishSub = fs.estimated_finish_at
+    ? ('<span class="mono cult-fast-countdown" data-fast-countdown="finish" data-target-iso="' +
+        esc(fs.estimated_finish_at) + '">' +
+        esc(cultivationFormatCountdown(fs.estimated_finish_at, 'finish')) + '</span>')
+    : '当前无训练倒计时';
+  var probeNote = fs.last_probe_at
+    ? ('<div class="cult-fast-micro">最近校准 <span class="mono">' + esc(cultivationFormatTimeShort(fs.last_probe_at)) + '</span></div>')
+    : '';
+
+  var wakeMain = '—';
+  var wakeSub = '';
+  var wakeTargetIso = fs.status === 'lock_deferred'
+    ? (fs.deferred_until || fs.next_wake_at)
+    : fs.next_wake_at;
+  if (fs.status === 'armed' && wakeTargetIso) {
+    wakeMain = '<span class="mono">' + esc(cultivationFormatTime(wakeTargetIso)) + '</span>';
+    wakeSub = '<span class="mono cult-fast-countdown" data-fast-countdown="wake" data-target-iso="' +
+      esc(wakeTargetIso) + '">' + esc(cultivationFormatCountdown(wakeTargetIso, 'wake')) +
+      '</span> · 含 +' + fs.buffer_minutes + ' 分钟缓冲';
+  } else if (fs.status === 'lock_deferred') {
+    wakeMain = wakeTargetIso
+      ? ('<span class="mono txt-warn">' + esc(cultivationFormatTime(wakeTargetIso)) + '</span>')
+      : '<span class="txt-warn">锁忙顺延中</span>';
+    wakeSub = (wakeTargetIso
+      ? ('<span class="mono cult-fast-countdown" data-fast-countdown="wake" data-target-iso="' +
+          esc(wakeTargetIso) + '">' + esc(cultivationFormatCountdown(wakeTargetIso, 'wake')) + '</span> · ')
+      : '') + '主任务锁忙，重试 ' + fs.retry_count + '/' + fs.max_retries;
+  } else if (fs.status === 'coalesced') {
+    var coalesceAtStr = cultivationFormatTime(fs.coalesced_into_at);
+    var coalesceTitle = fs.coalesced_into_label ||
+      (cultivationFormatTimeHHMM(fs.coalesced_into_at) ? (cultivationFormatTimeHHMM(fs.coalesced_into_at) + ' 常规日常') : '下次常规任务');
+    wakeMain = '<span class="txt-ok">' + esc(coalesceTitle) + '</span>';
+    wakeSub = (coalesceAtStr ? ('<span class="mono">' + esc(coalesceAtStr) + '</span> · ') : '') +
+      '距常规任务不足 ' + fs.coalesce_minutes + ' 分钟，已自动合并';
+  } else if (fs.status === 'running') {
+    var arrow = typeof svgIcon === 'function' ? (' ' + svgIcon('arrow', 'icon icon-xs') + ' ') : ' / ';
+    wakeMain = '<span class="txt-craft">独立唤醒执行中</span>';
+    wakeSub = 'StartUp' + arrow + 'OperProgress' + arrow + 'Depot';
+  } else if (fs.status === 'circuit_open') {
+    wakeMain = '<span class="txt-lack">熔断保护中</span>';
+    var circuitText = CULTIVATION_FAST_CIRCUIT_LABELS[fs.circuit_reason] || fs.reason || '已触发保护，待下次常规日常自动恢复';
+    wakeSub = esc(circuitText) +
+      (fs.circuit_open_until ? ('（至 <span class="mono">' + esc(cultivationFormatTimeShort(fs.circuit_open_until)) + '</span>）') : '');
+  } else if (fs.status === 'skipped') {
+    wakeMain = '<span class="txt-warn">已跳过本次唤醒</span>';
+    wakeSub = esc(fs.reason || '本次训练不单独唤醒，可随时恢复排期或等待下次常规日常');
+  } else if (fs.status === 'disabled') {
+    if (fs.enabled && !mastery.enabled) {
+      wakeMain = '<span class="txt-warn">需先开启自动专精</span>';
+      wakeSub = esc(fs.reason || '请先开启上方「自动推进开关」，快速专精排期即刻生效');
+    } else {
+      wakeMain = '未启用';
+      wakeSub = '开启「快速专精自动续训」后自动接管训练完工唤醒';
+    }
+  } else {
+    wakeMain = '已完成或停表';
+    var idleReason = fs.reason || CULTIVATION_FAST_NEXT_MAT_LABELS[fs.next_step_material_state] || '当前无待唤醒专精步骤';
+    wakeSub = esc(idleReason);
+  }
+
+  var quotaCls = fs.wakes_24h >= fs.max_wakes_24h
+    ? 'txt-lack'
+    : (fs.wakes_24h >= Math.max(1, fs.max_wakes_24h - 1) ? 'txt-warn' : '');
+  var busyMeta = fs.busy_reschedules > 0
+    ? (' · 繁忙顺延 <span class="mono">' + fs.busy_reschedules + '/' + fs.max_busy_reschedules + '</span>')
+    : '';
+  var nextStepMeta = '';
+  if (fs.next_step_label) {
+    nextStepMeta = '下阶：' + fs.next_step_label +
+      (CULTIVATION_FAST_NEXT_MAT_LABELS[fs.next_step_material_state]
+        ? ('（' + CULTIVATION_FAST_NEXT_MAT_LABELS[fs.next_step_material_state] + '）')
+        : '');
+  } else if (fs.next_step_material_state && fs.next_step_material_state !== 'none') {
+    nextStepMeta = CULTIVATION_FAST_NEXT_MAT_LABELS[fs.next_step_material_state] || '';
+  }
+
+  var busyBtn = (state.masterySaving || !!state.masteryBusyId) ? ' disabled' : '';
+  var canCancel = fs.enabled && mastery.enabled && (fs.status === 'armed' || fs.status === 'lock_deferred');
+  var canReplan = fs.enabled && mastery.enabled;
+  var replanLabel = fs.status === 'circuit_open'
+    ? '重置熔断并重排'
+    : (fs.status === 'skipped' ? '恢复本次排期' : '立即重新排期');
+
+  var clockSvg = typeof svgIcon === 'function' ? svgIcon('clock', 'icon icon-sm') : '';
+  var refreshSvg = typeof svgIcon === 'function' ? svgIcon('refresh', 'icon icon-xs') : '';
+  var shieldSvg = typeof svgIcon === 'function' ? svgIcon('shield', 'icon icon-xs') : '';
+  var reasonBanner = (fs.reason && fs.status !== 'circuit_open' && fs.status !== 'idle' && fs.status !== 'completed' && fs.status !== 'disabled')
+    ? ('<div class="cult-fast-reason">' + esc(fs.reason) + '</div>')
+    : '';
+
+  return '<div class="cult-subpane cult-fast-strip" id="cultMasteryFastStrip">' +
+    '<div class="cult-fast-head">' +
+      '<div class="cult-fast-title-group">' +
+        '<span class="cult-fast-title">' + clockSvg + '<span>快速专精调度状态</span></span>' +
+        '<span class="cult-fast-rules">&lt; <span class="mono">' + fs.coalesce_minutes + '</span> 分钟自动合并常规日常 · 全天候 · 独立调度锁</span>' +
+      '</div>' +
+      '<span class="badge ' + statusMeta.badgeCls + '" id="cultMasteryFastStatusBadge">' + esc(statusMeta.label) + '</span>' +
+    '</div>' +
+    '<div class="cult-fast-grid">' +
+      '<div class="cult-fast-cell">' +
+        '<div class="cult-fast-label">当前训练与计时来源</div>' +
+        '<div class="cult-fast-value">' + targetHeadline +
+          '<span class="cult-tag ' + srcMeta.tagCls + '" id="cultMasteryFastSourceBadge">' + esc(srcMeta.label) + '</span>' +
+          (fs.reducetime_chain_active && fs.status !== 'disabled' && fs.status !== 'completed' && (opName || fs.step_key)
+            ? '<span class="cult-tag is-craft" id="cultMasteryFastReducetimeBadge">连训减半 -50%</span>'
+            : '') +
+        '</div>' +
+        '<div class="cult-fast-sub">' + esc(targetSub) + '</div>' +
+      '</div>' +
+      '<div class="cult-fast-cell">' +
+        '<div class="cult-fast-label">预计完工时间（北京时间）</div>' +
+        '<div class="cult-fast-value">' + finishMain + '</div>' +
+        '<div class="cult-fast-sub">' + finishSub + '</div>' +
+        probeNote +
+      '</div>' +
+      '<div class="cult-fast-cell">' +
+        '<div class="cult-fast-label">下次唤醒排期</div>' +
+        '<div class="cult-fast-value">' + wakeMain + '</div>' +
+        '<div class="cult-fast-sub">' + wakeSub + '</div>' +
+      '</div>' +
+      '<div class="cult-fast-cell">' +
+        '<div class="cult-fast-label">24h 独立唤醒配额与操作</div>' +
+        '<div class="cult-fast-value">' +
+          '<span class="mono ' + quotaCls + '" id="cultMasteryFastQuota">' + fs.wakes_24h + ' / ' + fs.max_wakes_24h + '</span>' +
+          '<span class="cult-fast-quota-note">次 / 24h' + busyMeta + '</span>' +
+        '</div>' +
+        (nextStepMeta ? ('<div class="cult-fast-sub">' + esc(nextStepMeta) + '</div>') : '') +
+        '<div class="cult-fast-actions">' +
+          (canCancel
+            ? ('<button type="button" class="btn btn-sm btn-s" id="cultMasteryFastCancelBtn" onclick="runCultivationMasteryScheduleAction(\'cancel\')"' +
+                busyBtn + '>跳过本次唤醒</button>')
+            : '') +
+          (fs.enabled
+            ? ('<button type="button" class="btn btn-sm btn-s" id="cultMasteryFastReplanBtn" onclick="runCultivationMasteryScheduleAction(\'replan\')"' +
+                ((!canReplan || busyBtn) ? ' disabled' : '') + '>' +
+                (fs.status === 'circuit_open' ? shieldSvg : refreshSvg) + esc(replanLabel) + '</button>')
+            : '') +
+        '</div>' +
+      '</div>' +
+    '</div>' +
+    reasonBanner +
+    '<details class="cult-fast-details">' +
+      '<summary>协助者自动选择策略与公式估算依据说明</summary>' +
+      '<div class="cult-fast-details-body">' +
+        '<p><b>上游协助者选择策略（MaaCore v6.23.3 实测）：</b>执行专精时先确认开启训练再切换协助者，使已驻守满 5 小时的艾丽妮 / 逻各斯在专一升专二、专二升专三连训时可自然触发 -50% 减时；专一与专二阶段优先给具备时间缩减加成的协助者计 +0.7 权重（同职业总分 1.0），专三阶段自动改选最高加速协助者（如 +95% / +70% 专三专精干员）；心情低于 16/24 的干员自动排除。</p>' +
+        '<p><b>实测倒计时与公式估算回退：</b>每次专精执行后优先通过隔离的 Infrast(Training) 探针识别获取「实测倒计时」并加 +' + fs.buffer_minutes + ' 分钟缓冲；若探针暂未读到倒计时，自动回退「公式估算」——按预期 Top-1 精二协助者真实速度折算基础耗时（专一 8h / 专二 16h / 专三 24h），并在完整追踪到同干员上一阶使用艾丽妮 / 逻各斯连续满 5 小时衔接专二或专三时自动启用 -50% 减半链感知（无先前追踪记录时不盲猜减半）；若因心情低于 16/24 或人工更换协助者导致偶发早醒，由 TrainingRoomBusy 探针自动取消减半假设并重排。</p>' +
+        '<p><b>防冲突与熔断保护：</b>由独立定时调度器按专属调度锁运行（与主任务锁解耦），全天候生效；距常规日常或基建排班不足 ' + fs.coalesce_minutes + ' 分钟及更新窗口自动合并，不单独冷启动；锁忙按 +10 分钟最多顺延 ' + fs.max_retries + ' 次；触发 24h 上限（' + fs.max_wakes_24h + ' 次）、繁忙顺延超限、启动异常或维护时自动熔断并待下次常规日常恢复。</p>' +
+      '</div>' +
+    '</details>' +
+  '</div>';
+}
+
 function renderCultivationMasteryWindow() {
   var state = cultivationState();
   var mastery = cultivationMastery();
+  var fastSched = cultivationMasteryFastSchedule();
   var mRuntime = mastery.runtime || {};
   var mStatusLabel = CULTIVATION_MASTERY_RUNTIME_LABELS[mRuntime.status] || (mRuntime.status || '空闲');
   var mRuntimeLine = '专精运行状态：' + mStatusLabel +
     (mRuntime.message ? ' · ' + mRuntime.message : '') +
-    (mRuntime.updated_at ? ' · 更新于 ' + mRuntime.updated_at : '');
+    (mRuntime.updated_at ? ' · 更新于 ' + cultivationFormatTime(mRuntime.updated_at) : '');
   var candidates = cultivationMasteryOperatorCandidates();
   var sharedPool = cultivationFreshInventoryPool();
   var planRows = mastery.plans.map(function(plan, index) {
     return renderCultivationMasteryPlanRow(plan, index, sharedPool, mastery.plans.length);
   }).join('');
   var autoSortBtn = mastery.plans.length > 1
-    ? '<button class="btn" style="padding:3px 10px;font-size:12px" onclick="setCultivationMasteryPlanState(\'\', {move:\'auto\'})"' +
-      (state.masteryBusyId ? ' disabled' : '') + '>⚡ 按专精状态排序（专精中置顶）</button>'
+    ? '<button type="button" class="btn btn-sm btn-s" onclick="setCultivationMasteryPlanState(\'\', {move:\'auto\'})"' +
+      (state.masteryBusyId ? ' disabled' : '') + '>按专精状态排序（专精中置顶）</button>'
     : '';
+  var fastRuleHint = '< ' + fastSched.coalesce_minutes + ' 分钟自动合并常规日常 · 全天候 · 独立调度锁';
 
-  return '<section class="card" id="cultMasteryWindow" style="margin-top:16px">' +
+  return '<section class="card" id="cultMasteryWindow">' +
     '<div class="section-title">技能专精升级（独立小窗口 · 与干员培养异步）</div>' +
     '<div class="cult-toolbar">' +
       '<div class="cult-field"><label>自动推进开关</label>' +
-        '<div class="cult-switch"><input type="checkbox" id="cultMasteryEnabled" ' +
+        '<label class="cult-switch"><input type="checkbox" id="cultMasteryEnabled" ' +
         (mastery.enabled ? 'checked' : '') +
+        (state.masterySaving ? ' disabled' : '') +
         ' onchange="saveCultivationMasterySettings(this.checked)">' +
-        '<span>随日常任务收尾自动推进技能专精（与上方干员精英/等级培养完全异步，不接管日常理智刷图）</span></div></div>' +
+        '<span>随日常任务收尾自动推进技能专精（与干员精英/等级培养完全异步，不接管日常理智刷图）</span></label></div>' +
+      '<div class="cult-field"><label>快速专精自动续训</label>' +
+        '<label class="cult-switch"><input type="checkbox" id="cultMasteryFastEnabled" ' +
+        (fastSched.enabled ? 'checked' : '') +
+        (state.masterySaving ? ' disabled' : '') +
+        ' onchange="saveCultivationMasteryFastSettings(this.checked)">' +
+        '<span>快速专精自动续训（' + esc(fastRuleHint) + '）</span></label></div>' +
       '<div class="cult-field"><label>专精操作</label><div class="cult-actions">' +
-        '<button class="btn" id="cultMasteryAddBtn" onclick="cultivationOpenMasteryDraft(\'\')">+ 添加专精计划</button>' +
-        '<button class="btn btn-p" id="cultMasteryRunBtn" onclick="startCultivationMasteryRun()" ' +
+        '<button type="button" class="btn btn-sm btn-s" id="cultMasteryAddBtn" onclick="cultivationOpenMasteryDraft(\'\')">+ 添加专精计划</button>' +
+        '<button type="button" class="btn btn-sm btn-p" id="cultMasteryRunBtn" onclick="startCultivationMasteryRun()" ' +
         (state.runPending ? 'disabled' : '') + '>立即执行专精</button>' +
       '</div>' +
       '<div class="cult-note">支持训练室 1~3 技能专精一至三，缺高阶材料时自动赴加工站递归合成下位材料。</div></div>' +
@@ -3339,7 +4161,8 @@ function renderCultivationMasteryWindow() {
     '<div class="cult-note" style="margin-top:10px">' + esc(mRuntimeLine) + '</div>' +
     (state.masteryError ? '<div class="cult-error">' + esc(state.masteryError) + '</div>' : '') +
     (state.masteryNotice ? '<div class="cult-result">' + esc(state.masteryNotice) + '</div>' : '') +
-    '<div class="cult-card" style="margin-top:14px">' +
+    renderCultivationMasteryFastPanel(mastery) +
+    '<div class="cult-subpane">' +
       '<div class="cult-section-title">干员头像快速选择（专精中与队列干员自动置顶 · 点击头像配置专精并预测库存）</div>' +
       renderCultivationMasteryFilterBar() +
       '<div id="cultMasteryPickerMount">' + renderCultivationMasteryAvatarGrid(candidates) + '</div>' +
@@ -3347,11 +4170,360 @@ function renderCultivationMasteryWindow() {
     '<div id="cultMasteryDraftMount">' +
       (state.masteryDraft ? renderCultivationMasteryDraftForm(state.masteryDraft, candidates) : '') +
     '</div>' +
-    '<div class="cult-card" style="margin-top:14px"><div class="cult-section-title" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
+    '<div class="cult-subpane"><div class="cult-section-title" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
       '<span>专精计划队列（专精中默认优先 · 支持自由置顶/上下排序 · 自动结合仓库库存预测缺口）</span>' +
       autoSortBtn +
     '</div>' +
       (planRows || '<div class="cult-empty">还没有技能专精计划，点击上方任意干员头像或“+ 添加专精计划”即可配置。</div>') +
     '</div>' +
+  '</section>';
+}
+
+// ─── Autonomous SideStory Clear & Net-Stock 4000-Sanity Agent Window ───
+
+function activityAgentPayload() {
+  var raw = cultivationData().activity_agent;
+  return (raw && typeof raw === 'object') ? raw : null;
+}
+
+function activityAgentCurrentDraft() {
+  var state = cultivationState();
+  var payload = activityAgentPayload() || {};
+  var settings = payload.settings || {};
+  var ev = payload.active_event || null;
+  var actName = ev ? String(ev.name || '') : '';
+  var kwMap = settings.entry_keywords || {};
+  var serverKw = '';
+  if (ev && typeof ev.user_entry_keyword === 'string') {
+    serverKw = ev.user_entry_keyword;
+  } else if (actName && Array.isArray(kwMap[actName])) {
+    serverKw = kwMap[actName].join(' / ');
+  }
+  if (state.actAgentDraft && state.actAgentDirty) {
+    return state.actAgentDraft;
+  }
+  return {
+    enabled: !!settings.enabled,
+    auto_clear: settings.auto_clear !== false,
+    target_sanity: String(settings.target_sanity != null ? settings.target_sanity : 4000),
+    entry_keyword: serverKw,
+  };
+}
+
+function activityAgentSetDraft(patch) {
+  var state = cultivationState();
+  var base = activityAgentCurrentDraft();
+  state.actAgentDraft = Object.assign({}, base, patch || {});
+  state.actAgentDirty = true;
+  state.actAgentError = '';
+  if (!patch || (!Object.prototype.hasOwnProperty.call(patch, 'target_sanity') &&
+      !Object.prototype.hasOwnProperty.call(patch, 'entry_keyword'))) {
+    cultivationRenderIfVisible();
+  } else {
+    var dirtyEl = (typeof document !== 'undefined' && typeof document.getElementById === 'function')
+      ? document.getElementById('actAgentDirtyBadge')
+      : null;
+    if (dirtyEl) dirtyEl.style.display = 'inline-block';
+  }
+  return state.actAgentDraft;
+}
+
+async function runActivityAgentQuickAction(actionPatch) {
+  var state = cultivationState();
+  if (state.actAgentSaving) return false;
+  var payload = activityAgentPayload();
+  if (!payload || !actionPatch) return false;
+  var body = {revision: payload.revision};
+  if (actionPatch.mark_all_cleared) body.mark_all_cleared = true;
+  if (actionPatch.reset_failures) body.reset_failures = true;
+  state.actAgentSaving = true;
+  state.actAgentError = '';
+  state.actAgentNotice = '';
+  state.fetchSeq += 1;
+  cultivationRenderIfVisible();
+  try {
+    var response = await apiResponse('activity-agent/settings', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    });
+    if (!response.ok || !response.data || response.data.ok === false) {
+      state.actAgentError = cultivationErrorText(response.data) || '活动代理操作失败';
+      return false;
+    }
+    var readData = await cultivationReadBack();
+    if (readData) {
+      applyCultivationPayload(readData, {preserveDraft: true, keepMessages: true});
+    } else if (state.data) {
+      state.data.activity_agent = response.data;
+    }
+    state.actAgentNotice = actionPatch.mark_all_cleared
+      ? '已将本期活动全部关卡标记为已首通'
+      : '已重置本期活动关卡熔断计数';
+    return true;
+  } finally {
+    state.actAgentSaving = false;
+    cultivationRenderIfVisible();
+  }
+}
+
+async function saveActivityAgentSettings(extraPatch) {
+  if (extraPatch && (extraPatch.mark_all_cleared || extraPatch.reset_failures)) {
+    return runActivityAgentQuickAction(extraPatch);
+  }
+  var state = cultivationState();
+  if (state.actAgentSaving) return false;
+  var payload = activityAgentPayload();
+  if (!payload) return false;
+  var draft = Object.assign({}, activityAgentCurrentDraft(), extraPatch || {});
+  var rawSanity = String(draft.target_sanity || '').trim();
+  if (!/^[0-9]+$/.test(rawSanity)) {
+    state.actAgentError = '搬店理智目标必须为 100~50000 的整数';
+    cultivationRenderIfVisible();
+    return false;
+  }
+  var numSanity = parseInt(rawSanity, 10);
+  if (!Number.isInteger(numSanity) || numSanity < 100 || numSanity > 50000) {
+    state.actAgentError = '搬店理智目标必须为 100~50000 的整数';
+    cultivationRenderIfVisible();
+    return false;
+  }
+  var body = {
+    enabled: !!draft.enabled,
+    auto_clear: !!draft.auto_clear,
+    target_sanity: numSanity,
+    revision: payload.revision,
+  };
+  var ev = payload.active_event || null;
+  if (ev && ev.name) {
+    body.entry_activity_name = String(ev.name);
+    body.entry_keyword = String(draft.entry_keyword || '').trim();
+  }
+  if (extraPatch && extraPatch.mark_all_cleared) body.mark_all_cleared = true;
+  if (extraPatch && extraPatch.reset_failures) body.reset_failures = true;
+
+  state.actAgentSaving = true;
+  state.actAgentError = '';
+  state.actAgentNotice = '';
+  state.fetchSeq += 1;
+  cultivationRenderIfVisible();
+  try {
+    var response = await apiResponse('activity-agent/settings', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    });
+    if (!response.ok || !response.data || response.data.ok === false) {
+      state.actAgentError = cultivationErrorText(response.data) || '活动代理设置保存失败';
+      return false;
+    }
+    state.actAgentDirty = false;
+    state.actAgentDraft = null;
+    var readData = await cultivationReadBack();
+    if (readData) {
+      applyCultivationPayload(readData, {preserveDraft: true, keepMessages: true});
+    } else if (state.data) {
+      state.data.activity_agent = response.data;
+    }
+    state.actAgentNotice = (extraPatch && extraPatch.mark_all_cleared)
+      ? '已将本期活动全部关卡标记为已首通'
+      : ((extraPatch && extraPatch.reset_failures) ? '已重置本期活动关卡熔断计数' : '活动自动代理设置已保存');
+    return true;
+  } finally {
+    state.actAgentSaving = false;
+    cultivationRenderIfVisible();
+  }
+}
+
+async function startActivityAgentRun(allowMedicine) {
+  var state = cultivationState();
+  if (state.runPending) return false;
+  if (allowMedicine && typeof confirm === 'function') {
+    if (!confirm('确认允许消耗库存理智药，一次性推完本期新活动剩余首通关卡并开始刷低库存材料吗？')) {
+      return false;
+    }
+  }
+  state.runPending = true;
+  state.actAgentError = '';
+  state.actAgentNotice = '';
+  state.fetchSeq += 1;
+  cultivationRenderIfVisible();
+  try {
+    var response = await apiResponse('activity-agent/run', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({allow_medicine: !!allowMedicine}),
+    });
+    if (!response.ok || !response.data || response.data.ok === false) {
+      state.actAgentError = cultivationErrorText(response.data) || '活动代理任务未能启动';
+      return false;
+    }
+    state.actAgentNotice = allowMedicine
+      ? '已启动活动吃药速通与低库存刷取任务（可在日志页查看实时输出）'
+      : '已启动活动自动开荒与低库存刷取任务（仅消耗自然理智）';
+    await loadCultivation({preserveDraft: true});
+    return true;
+  } finally {
+    state.runPending = false;
+    cultivationRenderIfVisible();
+  }
+}
+
+function renderActivityAgentWindow() {
+  var payload = activityAgentPayload();
+  if (!payload) return '';
+  var state = cultivationState();
+  var draft = activityAgentCurrentDraft();
+  var ev = payload.active_event || null;
+  var dec = payload.decision || {};
+  var rt = payload.runtime || {};
+  var rtLine = '代理状态：' + (rt.status || 'idle') +
+    (rt.message ? ' · ' + rt.message : '') +
+    (rt.updated_at ? ' · ' + cultivationFormatTime(rt.updated_at) : '');
+
+  var eventHtml = '';
+  if (!ev) {
+    eventHtml = '<div class="cult-empty" style="margin-top:12px">当前没有开放中的 SideStory 活动；新活动开服并更新资源后将自动发现并接管。</div>';
+  } else {
+    var spent = Number(ev.spent_sanity) || 0;
+    var target = Math.max(1, Number(ev.target_sanity) || 4000);
+    var pct = Math.min(100, Math.round((spent / target) * 100));
+    var remDays = Math.floor((Number(ev.remaining_seconds) || 0) / 86400);
+    var remHours = Math.floor(((Number(ev.remaining_seconds) || 0) % 86400) / 3600);
+    var cp = ev.clear_progress || {cleared_count: 0, total_count: 0, stages: []};
+    var manualStages = Array.isArray(cp.manual_clear_stages) ? cp.manual_clear_stages : [];
+    var hasFailures = (cp.stages || []).some(function(s) {
+      return Number(s.failures) > 0 || Number(s.failed_day_count) > 0 || !!s.manual_clear_required;
+    }) || (ev.failed_copilot_ids || []).length > 0;
+
+    var candsHtml = '<div class="cult-activity-grid">' +
+      (ev.candidates || []).map(function(c) {
+        var isPicked = dec.selected_stage === c.stage && !ev.shop_budget_met;
+        var cardCls = 'cult-mat-item ' + (isPicked ? 'is-craft' : (c.blocked ? 'is-lack' : 'is-ok'));
+        var tagHtml = isPicked
+          ? '<span class="cult-mat-badge is-craft">当前锁定</span>'
+          : (c.manual_clear_required ? '<span class="cult-mat-badge is-lack">待人工通关</span>'
+            : (c.blocked ? '<span class="cult-mat-badge is-lack">已熔断</span>'
+              : (c.cleared ? '<span class="cult-mat-badge is-ok">已解锁代理</span>'
+                : (c.assumed_unlocked ? '<span class="cult-mat-badge is-ok">复刻默认解锁</span>'
+                  : (c.deferred_today ? '<span class="cult-mat-badge">明日重试</span>'
+                    : '<span class="cult-mat-badge">待首通</span>')))));
+        return '<div class="' + cardCls + '">' +
+          '<div class="cult-mat-item-head">' +
+            '<span><b class="mono">' + esc(c.stage) + '</b> · ' + esc(c.item_name) + '<span class="cult-ap-cost">（' + Number(c.ap_cost || 21) + ' 理智）</span></span>' +
+            tagHtml +
+          '</div>' +
+          '<div class="cult-mat-item-sub">仓库现成 <b class="mono">' + Number(c.depot_stock || 0) + '</b> − 培养/专精需求 <b class="mono">' +
+            Number(c.active_demand || 0) + '</b> ＝ <b class="mono">净库存 ' + Number(c.net_stock || 0) + '</b></div>' +
+        '</div>';
+      }).join('') + '</div>';
+
+    var stagesPills = (cp.stages || []).map(function(st) {
+      if (st.cleared) {
+        return '<span class="pip is-done">' + esc(st.code) + '</span>';
+      }
+      if (st.manual_clear_required) {
+        return '<span class="pip is-lack" title="' + esc(st.fail_reason || '连续2天自动未通') + '">' + esc(st.code) + '（待人工通关）</span>';
+      }
+      if (st.blocked && st.blocked_by) {
+        return '<span class="pip is-lack">' + esc(st.code) + '（前置待手动）</span>';
+      }
+      if (st.blocked) {
+        return '<span class="pip is-lack">' + esc(st.code) + '（熔断）</span>';
+      }
+      if (st.deferred_today && st.blocked_by) {
+        return '<span class="pip">' + esc(st.code) + '（顺延次日）</span>';
+      }
+      if (st.deferred_today) {
+        return '<span class="pip" title="' + esc(st.fail_reason || '今日已尝试失败') + '">' + esc(st.code) + '（1/2天·明日重试）</span>';
+      }
+      return '<span class="pip is-next">' + esc(st.code) + '</span>';
+    }).join(' ');
+
+    var manualBanner = manualStages.length > 0
+      ? '<div class="cult-error" style="margin-top:10px">关卡 ' + esc(manualStages.join('、')) +
+        ' 已连续 2 个游戏日自动首通失败，后续已停止自动尝试并发送 TG 通知；请手动借助战通关，完成后可点击下方「全部标为已首通」。</div>'
+      : '';
+
+    var setLine = ev.selected_set_title
+      ? ' · 已匹配零助战作业集：<b>' + esc(ev.selected_set_title) + '</b>'
+      : ' · 开荒时自动检索 PRTS「一摆到底」100% 自持干员作业（0 助战）';
+
+    eventHtml = '<div class="cult-subpane">' +
+      '<div class="cult-section-title" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">' +
+        '<span>当期活动：' + esc(ev.name) + '（<span class="mono">' + esc(ev.prefix) + '</span> · <span class="mono">' + esc(ev.activity_id) + '</span>）</span>' +
+        '<span class="cult-tag ' + (ev.shop_budget_met ? 'is-ready' : 'is-craft') + '">' +
+          (ev.shop_budget_met ? '搬店理智已达标' : ('剩余 ' + remDays + '天' + remHours + '小时')) +
+        '</span>' +
+      '</div>' +
+      '<div class="cult-note">' + esc(dec.reason || '') + '</div>' +
+      manualBanner +
+      '<div style="margin-top:12px">' +
+        '<div class="meter-head">' +
+          '<span>搬空商店理智进度</span>' +
+          '<strong class="mono">' + spent + ' / ' + target + ' 理智（' + pct + '%） · ' +
+            (ev.shop_budget_met ? '后续理智已回流培养/常驻' : ('距目标还差 ' + Math.max(0, target - spent) + ' 理智')) + '</strong>' +
+        '</div>' +
+        '<div class="meter-track"><div class="meter-fill" style="width:' + pct + '%"></div></div>' +
+      '</div>' +
+      candsHtml +
+      '<div class="cult-step-bar" style="margin-top:12px">' +
+        '<span class="cult-step-label">首通开荒进度（' + Number(cp.cleared_count || 0) + '/' + Number(cp.total_count || 0) + '）：</span>' +
+        '<div class="pip-strip" style="margin:0">' + stagesPills + '</div>' +
+      '</div>' +
+      '<div class="cult-note" style="margin-top:8px">来源：' + esc(ev.source || '') +
+        (ev.has_official_stage_nav ? '（官方关卡导航已就绪）' : '（首日动态 OCR 导航已注入）') +
+        setLine + '</div>' +
+      '<div class="cult-actions" style="margin-top:12px">' +
+        '<button type="button" class="btn btn-p" id="actAgentRunBtn" onclick="startActivityAgentRun(false)" ' +
+          (state.runPending ? 'disabled' : '') + '>立即推进开荒/刷活动（仅自然理智）</button>' +
+        '<button type="button" class="btn btn-s" id="actAgentRunMedBtn" onclick="startActivityAgentRun(true)" ' +
+          (state.runPending ? 'disabled' : '') + '>允许吃药一键推完首通并开刷</button>' +
+        (cp.cleared_count < cp.total_count
+          ? '<button type="button" class="btn btn-s" onclick="saveActivityAgentSettings({mark_all_cleared:true})" ' +
+              (state.actAgentSaving ? 'disabled' : '') + '>全部标为已首通</button>'
+          : '') +
+        (hasFailures
+          ? '<button type="button" class="btn btn-s" onclick="saveActivityAgentSettings({reset_failures:true})" ' +
+              (state.actAgentSaving ? 'disabled' : '') + '>重置关卡熔断</button>'
+          : '') +
+      '</div>' +
+    '</div>';
+  }
+
+  return '<section class="card" id="cultActivityAgentWindow">' +
+    '<div class="section-title">新活动自动开荒与低库存搬店代理（目标 C）</div>' +
+    '<div class="cult-toolbar">' +
+      '<div class="cult-field"><label>启用活动自动代理</label>' +
+        '<label class="cult-switch"><input type="checkbox" id="actAgentEnabled" ' +
+          (draft.enabled ? 'checked' : '') +
+          ' onchange="activityAgentSetDraft({enabled:this.checked})">' +
+        '<span>新活动开启后优先刷当期净库存最少（现成库存 − 培养/专精需求）的蓝材料关，刷满搬店理智后自动回流培养/常驻。</span></label></div>' +
+      '<div class="cult-field"><label>新活动自动抄作业开荒</label>' +
+        '<label class="cult-switch"><input type="checkbox" id="actAgentAutoClear" ' +
+          (draft.auto_clear ? 'checked' : '') +
+          ' onchange="activityAgentSetDraft({auto_clear:this.checked})">' +
+        '<span>自动推完普通章全部关卡拿齐首通源石（禁用助战）；单关连续 2 个游戏日尝试失败则自动停试并发送 TG 人工通关提醒。</span></label></div>' +
+      '<div class="cult-field"><label>搬店理智目标（每期活动）</label>' +
+        '<input id="actAgentTargetSanity" type="text" inputmode="numeric" style="max-width:140px" value="' +
+          esc(draft.target_sanity) + '" oninput="activityAgentSetDraft({target_sanity:this.value})">' +
+        '<span class="cult-note">默认 4000 理智（约够搬空商店），达标后发 TG 提醒兑换商店。</span></div>' +
+      (ev ? (
+        '<div class="cult-field"><label>大厅关卡入口词（首日兜底）</label>' +
+          '<input id="actAgentEntryKw" type="text" style="max-width:180px" placeholder="如：美梦时间" value="' +
+            esc(draft.entry_keyword) + '" oninput="activityAgentSetDraft({entry_keyword:this.value})">' +
+          '<span class="cult-note">官方未同步 &lt;前缀&gt;.json 时用此入口词进图。</span></div>'
+      ) : '') +
+      '<div class="cult-field"><label>保存</label><div class="cult-actions">' +
+        '<button class="btn btn-p" id="actAgentSaveBtn" onclick="saveActivityAgentSettings()" ' +
+          (state.actAgentSaving ? 'disabled' : '') + '>保存活动设置</button>' +
+        '<span class="cult-tag" id="actAgentDirtyBadge" style="display:' + (state.actAgentDirty ? 'inline-block' : 'none') + '">未保存</span>' +
+      '</div></div>' +
+    '</div>' +
+    '<div class="cult-note" style="margin-top:10px">' + esc(rtLine) + '</div>' +
+    (payload.error ? '<div class="cult-error">' + esc(payload.error) + '</div>' : '') +
+    (state.actAgentError ? '<div class="cult-error">' + esc(state.actAgentError) + '</div>' : '') +
+    (state.actAgentNotice ? '<div class="cult-result">' + esc(state.actAgentNotice) + '</div>' : '') +
+    eventHtml +
   '</section>';
 }

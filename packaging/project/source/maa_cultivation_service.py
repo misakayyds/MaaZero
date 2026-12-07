@@ -14,6 +14,7 @@ import tomllib
 import uuid
 
 _THREAD_LOCK = threading.RLock()
+_MEDICINE_FALLBACK_LOCK = threading.RLock()
 MAX_GOALS = 20
 PRIORITY_MODES = ('cultivation_first', 'activity_first')
 MEDICINE_MODES = ('expire_only', 'cultivation_all', 'strict_none')
@@ -178,6 +179,37 @@ def _default_medicine_mode(config_dir=None):
     return 'expire_only'
 
 
+def _mastery_scheduler():
+    try:
+        import maa_mastery_scheduler
+        return maa_mastery_scheduler
+    except ModuleNotFoundError:
+        return None
+
+
+def _default_fast_schedule():
+    sched = _mastery_scheduler()
+    if sched is not None:
+        return sched.default_fast_schedule()
+    return {
+        'enabled': False, 'coalesce_minutes': 30, 'buffer_minutes': 4,
+        'max_wakes_24h': 4, 'max_retries': 3, 'max_busy_reschedules': 2,
+        'status': 'disabled', 'status_label': '未开启', 'reason': '',
+        'circuit_reason': '', 'circuit_open_until': '',
+        'operator_id': '', 'operator_name': '', 'skill_index': 0, 'target_level': 0, 'step_key': '',
+        'trainer_name': '', 'trainer_bonus_pct': None,
+        'time_source': 'none', 'time_source_detail': '',
+        'estimated_finish_at': '', 'next_wake_at': '',
+        'coalesced_into_at': '', 'coalesced_into_label': '', 'deferred_until': '',
+        'last_probe_at': '', 'last_wake_at': '', 'last_wake_result': '', 'last_wake_error': '',
+        'updated_at': '', 'wakes_24h': 0, 'wake_history': [],
+        'retry_count': 0, 'busy_reschedules': 0, 'skipped_step_key': '',
+        'next_step_material_state': 'none', 'next_step_label': '',
+        'tracked_step_key': '', 'tracked_operator_id': '', 'tracked_started_at': '',
+        'tracked_level': 0, 'tracked_used_reducetime': False, 'reducetime_chain_active': False,
+    }
+
+
 def _default_state(config_dir=None):
     return {'schema_version': 1, 'revision': 0,
             'settings': {'enabled': False, 'priority_mode': 'cultivation_first',
@@ -189,7 +221,8 @@ def _default_state(config_dir=None):
                          'confirmed_at': '', 'updated_at': '', 'events': []},
             'runtime': {'status': 'idle', 'message': '', 'updated_at': ''},
             'mastery': {'enabled': False, 'plans': [],
-                        'runtime': {'status': 'idle', 'message': '', 'updated_at': ''}},
+                        'runtime': {'status': 'idle', 'message': '', 'updated_at': ''},
+                        'fast_schedule': _default_fast_schedule()},
             'notifications': {}}
 
 
@@ -243,6 +276,18 @@ def load_state(config_dir):
     mastery.setdefault('enabled', False)
     mastery.setdefault('plans', [])
     mastery.setdefault('runtime', {'status': 'idle', 'message': '', 'updated_at': ''})
+    if 'fast_schedule' in mastery and not isinstance(mastery.get('fast_schedule'), dict):
+        raise ValueError('快速专精调度状态格式无效；未覆盖现有数据')
+    sched = _mastery_scheduler()
+    if sched is not None:
+        mastery['fast_schedule'] = sched.normalize_fast_schedule(
+            mastery.get('fast_schedule')
+        )
+    else:
+        fallback_fs = _default_fast_schedule()
+        if isinstance(mastery.get('fast_schedule'), dict):
+            fallback_fs.update(mastery['fast_schedule'])
+        mastery['fast_schedule'] = fallback_fs
     if (type(mastery.get('enabled')) is not bool
             or not isinstance(mastery.get('plans'), list)
             or not isinstance(mastery.get('runtime'), dict)):
@@ -275,6 +320,53 @@ def _state_lock(config_dir):
                     msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
                 else:
                     fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+@contextmanager
+def _medicine_lock_fallback(config_dir):
+    """Fallback L4 OS lock on <config_dir>/medicine.lock if maa_medicine_service is absent."""
+    directory = Path(config_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    with _MEDICINE_FALLBACK_LOCK:
+        handle = (directory / 'medicine.lock').open('a+b')
+        locked = False
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                handle.seek(0, os.SEEK_END)
+                if handle.tell() == 0:
+                    handle.write(b'0')
+                    handle.flush()
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            locked = True
+            yield
+        finally:
+            if locked:
+                try:
+                    if os.name == 'nt':
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                finally:
+                    handle.close()
+            else:
+                handle.close()
+
+
+def _acquire_medicine_lock(config_dir):
+    try:
+        import maa_medicine_service as med_svc
+        lock_fn = getattr(med_svc, '_medicine_lock', None)
+        if callable(lock_fn):
+            return lock_fn(config_dir)
+    except ModuleNotFoundError:
+        pass
+    return _medicine_lock_fallback(config_dir)
 
 
 def _write(config_dir, state):
@@ -750,9 +842,34 @@ def _payload(config_dir, catalog, state):
         inventory.get('items') if inventory.get('available') else {},
         inventory_verified,
     )
-    return {**state, 'red_ticket': red_ticket, 'plan': plan, 'catalog': catalog,
+    activity_agent = None
+    try:
+        import maa_activity_agent
+        activity_agent = maa_activity_agent.evaluate_event_plan(
+            config_dir=config_dir,
+            catalog=catalog,
+            inventory_items=inventory.get('items') if inventory.get('available') else {},
+            inventory_verified=inventory_verified,
+            activity_file=ACTIVITY_FILE,
+        )
+    except Exception as err:
+        activity_agent = {
+            'error': f'活动代理状态读取异常: {type(err).__name__}',
+            'settings': {'enabled': False, 'auto_clear': True, 'target_sanity': 4000},
+            'runtime': {'status': 'error', 'message': str(err)[:160], 'updated_at': ''},
+            'revision': 1,
+            'active_event': None,
+            'decision': {'action': 'error', 'reason': str(err)[:160], 'selected_stage': ''},
+        }
+    mastery_view = dict(state.get('mastery') or {})
+    sched = _mastery_scheduler()
+    if sched is not None:
+        mastery_view['fast_schedule'] = sched.public_fast_schedule(mastery_view)
+    else:
+        mastery_view['fast_schedule'] = dict(mastery_view.get('fast_schedule') or _default_fast_schedule())
+    return {**state, 'mastery': mastery_view, 'red_ticket': red_ticket, 'plan': plan, 'catalog': catalog,
             'operator_snapshot': snapshot, 'snapshot_status': snapshot_status,
-            'weekly_context': weekly_context}
+            'weekly_context': weekly_context, 'activity_agent': activity_agent}
 
 
 def get_payload(config_dir, catalog_path):
@@ -809,15 +926,16 @@ def update_settings(config_dir, catalog_path, body):
 
         med_path = Path(config_dir) / 'medicine-plan.json'
         if 'medicine_mode' in body or 'activity_threshold' in body or med_path.exists():
-            existing_med = _read_optional_json(med_path) or {}
-            prev_thr = existing_med.get('threshold', 80)
-            if type(prev_thr) is not int or not 0 <= prev_thr <= 9999:
-                prev_thr = 80
-            next_thr = body['activity_threshold'] if 'activity_threshold' in body else prev_thr
-            _atomic_write_json(med_path, {
-                'enabled': next_medicine != 'strict_none',
-                'threshold': next_thr,
-            })
+            with _acquire_medicine_lock(config_dir):
+                existing_med = _read_optional_json(med_path) or {}
+                prev_thr = existing_med.get('threshold', 80)
+                if type(prev_thr) is not int or not 0 <= prev_thr <= 9999:
+                    prev_thr = 80
+                next_thr = body['activity_threshold'] if 'activity_threshold' in body else prev_thr
+                _atomic_write_json(med_path, {
+                    'enabled': next_medicine != 'strict_none',
+                    'threshold': next_thr,
+                })
     return _payload(config_dir, catalog, state)
 
 
@@ -923,6 +1041,7 @@ def set_goal_state(config_dir, catalog_path, body):
         if 'move' in body and body['move'] is not None:
             _move_list_item(state['goals'], goal, body['move'])
         goal['updated_at'] = _now()
+        _prune_notifications(state)
         state['revision'] += 1
         _write(config_dir, state)
     return _payload(config_dir, catalog, state)
@@ -1222,15 +1341,80 @@ def _normalize_oper_progress_result(value):
     return ''
 
 
-def update_mastery_settings(config_dir, catalog_path, body):
+def update_mastery_settings(config_dir, catalog_path, body, *, resource_dir=None, crontab_raw=None):
     _object(body)
     _bool(body, 'enabled')
+    _bool(body, 'fast_enabled')
     catalog = load_catalog(catalog_path)
+    sched = _mastery_scheduler()
+    res_dir = resource_dir if resource_dir is not None else (
+        sched.DEFAULT_RESOURCE_DIR if sched is not None else Path(ITEM_FILE).parent
+    )
+    effective_crontab = (
+        (sched.read_system_crontab() if crontab_raw is None else crontab_raw)
+        if sched is not None
+        else b''
+    )
     with _state_lock(config_dir):
         state = load_state(config_dir)
         _check_revision(state, body)
         if 'enabled' in body:
             state['mastery']['enabled'] = body['enabled']
+        if 'fast_enabled' in body:
+            fs = (
+                sched.normalize_fast_schedule(state['mastery'].get('fast_schedule'))
+                if sched is not None
+                else dict(state['mastery'].get('fast_schedule') or _default_fast_schedule())
+            )
+            fs['enabled'] = body['fast_enabled']
+            state['mastery']['fast_schedule'] = fs
+        cur_fs = state['mastery'].get('fast_schedule') or {}
+        if sched is not None and cur_fs.get('status') != 'running':
+            toggled_fast_on = body.get('fast_enabled') is True
+            sched.plan_fast_schedule_in_place(
+                state,
+                catalog,
+                config_dir=config_dir,
+                resource_dir=res_dir,
+                source='replan',
+                clear_circuit=toggled_fast_on,
+                clear_skip=toggled_fast_on,
+                crontab_raw=effective_crontab,
+            )
+        state['revision'] += 1
+        _write(config_dir, state)
+    return _payload(config_dir, catalog, state)
+
+
+def update_mastery_schedule(config_dir, catalog_path, body, *, resource_dir=None, crontab_raw=None):
+    _object(body)
+    action = body.get('action')
+    if not isinstance(action, str) or action not in ('cancel', 'replan'):
+        raise ValueError('不支持的快速专精调度操作，仅支持 cancel 或 replan')
+    sched = _mastery_scheduler()
+    if sched is None:
+        raise ValueError('快速专精调度模块尚未部署')
+    catalog = load_catalog(catalog_path)
+    res_dir = resource_dir if resource_dir is not None else sched.DEFAULT_RESOURCE_DIR
+    effective_crontab = (
+        sched.read_system_crontab() if crontab_raw is None else crontab_raw
+    ) if action == 'replan' else b''
+    with _state_lock(config_dir):
+        state = load_state(config_dir)
+        _check_revision(state, body)
+        if action == 'cancel':
+            sched.cancel_fast_schedule_in_place(state)
+        else:
+            sched.plan_fast_schedule_in_place(
+                state,
+                catalog,
+                config_dir=config_dir,
+                resource_dir=res_dir,
+                source='replan',
+                clear_circuit=True,
+                clear_skip=True,
+                crontab_raw=effective_crontab,
+            )
         state['revision'] += 1
         _write(config_dir, state)
     return _payload(config_dir, catalog, state)
@@ -1242,6 +1426,8 @@ def save_mastery_plan(config_dir, catalog_path, body):
         _bool(body, key)
     catalog = load_catalog(catalog_path)
     operators = catalog.get('operators', {})
+    sched = _mastery_scheduler()
+    effective_crontab = sched.read_system_crontab() if sched is not None else b''
     with _state_lock(config_dir):
         state = load_state(config_dir)
         _check_revision(state, body)
@@ -1328,6 +1514,7 @@ def save_mastery_plan(config_dir, catalog_path, body):
             ),
             'training_skill': prev_training_skill if still_training else 0,
             'training_level': prev_training_level if still_training else 0,
+            'training_started_at': (existing or {}).get('training_started_at', '') if still_training else '',
             'last_run_at': '' if operator_changed else (existing or {}).get('last_run_at', ''),
             'updated_at': now,
         }
@@ -1342,6 +1529,16 @@ def save_mastery_plan(config_dir, catalog_path, body):
                 plans.sort(key=_mastery_plan_auto_tier)
         else:
             plans[plans.index(existing)] = candidate
+        cur_fs = state['mastery'].get('fast_schedule') or {}
+        if sched is not None and cur_fs.get('enabled') and cur_fs.get('status') != 'running':
+            sched.plan_fast_schedule_in_place(
+                state,
+                catalog,
+                config_dir=config_dir,
+                resource_dir=sched.DEFAULT_RESOURCE_DIR,
+                source='replan',
+                crontab_raw=effective_crontab,
+            )
         state['revision'] += 1
         _write(config_dir, state)
     return _payload(config_dir, catalog, state)
@@ -1352,6 +1549,8 @@ def set_mastery_plan_state(config_dir, catalog_path, body):
     for key in ('enabled', 'completed', 'delete'):
         _bool(body, key)
     catalog = load_catalog(catalog_path)
+    sched = _mastery_scheduler()
+    effective_crontab = sched.read_system_crontab() if sched is not None else b''
     with _state_lock(config_dir):
         state = load_state(config_dir)
         _check_revision(state, body)
@@ -1367,6 +1566,7 @@ def set_mastery_plan_state(config_dir, catalog_path, body):
             raise ValueError('专精计划不存在')
         if body.get('delete') is True:
             plans.remove(plan)
+            _prune_notifications(state)
         else:
             for key in ('enabled', 'completed'):
                 if key in body:
@@ -1389,6 +1589,16 @@ def set_mastery_plan_state(config_dir, catalog_path, body):
             elif body.get('completed') is True and not state['mastery'].get('manual_order'):
                 plans.sort(key=_mastery_plan_auto_tier)
             plan['updated_at'] = _now()
+        cur_fs = state['mastery'].get('fast_schedule') or {}
+        if sched is not None and cur_fs.get('enabled') and cur_fs.get('status') != 'running':
+            sched.plan_fast_schedule_in_place(
+                state,
+                catalog,
+                config_dir=config_dir,
+                resource_dir=sched.DEFAULT_RESOURCE_DIR,
+                source='replan',
+                crontab_raw=effective_crontab,
+            )
         state['revision'] += 1
         _write(config_dir, state)
     return _payload(config_dir, catalog, state)
@@ -1403,6 +1613,25 @@ def set_mastery_runtime(config_dir, status, message):
         _write(config_dir, state)
 
 
+def owned_operator_elites(payload):
+    """Return {operator_id: elite} when operator snapshot is available and fresh; else {}."""
+    if not isinstance(payload, dict):
+        return {}
+    op_status = (payload.get('snapshot_status') or {}).get('operators') or {}
+    if op_status.get('available') is not True or op_status.get('stale') is True:
+        return {}
+    snapshot = payload.get('operator_snapshot') or {}
+    elites = {}
+    for op in snapshot.get('own_opers') or []:
+        if not isinstance(op, dict):
+            continue
+        op_id = str(op.get('id') or '').strip()
+        elite = op.get('elite')
+        if op_id and type(elite) is int and elite >= 0:
+            elites[op_id] = elite
+    return elites
+
+
 def record_mastery_results(config_dir, catalog_path, details_list, *, summary=None, submitted_plans=None):
     if not isinstance(details_list, list):
         raise ValueError('专精回调结果格式无效')
@@ -1410,11 +1639,18 @@ def record_mastery_results(config_dir, catalog_path, details_list, *, summary=No
     operators_meta = catalog.get('operators') or {}
     now = _now()
     pending_elite = []
+    pending_skill_level = []
     if isinstance(submitted_plans, list):
         for p in submitted_plans:
-            if (isinstance(p, dict) and type(p.get('elite')) is int and p['elite'] > 0
+            if not isinstance(p, dict):
+                continue
+            p_role = str(p.get('role', '') or '')
+            p_name = str(p.get('name', '') or '')
+            if (type(p.get('elite')) is int and p['elite'] > 0
                     and 'skill_mastery' not in p and 'skill_level' not in p):
-                pending_elite.append((str(p.get('role', '') or ''), str(p.get('name', '') or ''), p['elite']))
+                pending_elite.append((p_role, p_name, p['elite']))
+            if type(p.get('skill_level')) is int and p['skill_level'] > 0:
+                pending_skill_level.append((p_role, p_name, p['skill_level']))
     with _state_lock(config_dir):
         state = load_state(config_dir)
         plans = state['mastery']['plans']
@@ -1441,6 +1677,8 @@ def record_mastery_results(config_dir, catalog_path, details_list, *, summary=No
         updated_plans = []
         updated_elite_goals = []
         advanced_in_run = set()
+        skill_level_verified_in_run = set()
+        skill_level_failed_in_run = set()
         for item in details_list:
             if not isinstance(item, dict):
                 continue
@@ -1492,21 +1730,43 @@ def record_mastery_results(config_dir, catalog_path, details_list, *, summary=No
                 continue
             if plan is None:
                 continue
-            if is_skill_level_cb:
+            pending_skill_idx = next(
+                (idx for idx, (pr, pn, _sl) in enumerate(pending_skill_level)
+                 if pn == name and (not pr or not role or pr == role)),
+                None,
+            )
+            is_inferred_skill_level_cb = (
+                not is_skill_mastery_cb
+                and not is_skill_level_cb
+                and pending_skill_idx is not None
+                and detail_code != 'TrainingRoomBusy'
+            )
+            if is_skill_level_cb or is_inferred_skill_level_cb:
+                if pending_skill_idx is not None:
+                    pending_skill_level.pop(pending_skill_idx)
                 if detail_code in ('Completed', 'AlreadySatisfied'):
                     plan['skill_level_7_verified'] = True
-                elif detail_code in ('ResourceInsufficient', 'PrerequisiteNotMet', 'RecognitionFailed', 'OperatorNotFound'):
+                    skill_level_verified_in_run.add(plan['id'])
+                elif detail_code in ('ResourceInsufficient', 'FormulaLocked', 'PrerequisiteNotMet',
+                                     'RecognitionFailed', 'OperatorNotFound', 'Interrupt'):
                     plan['status'] = 'blocked'
                     plan['status_detail'] = detail_code
                     plan['status_label'] = '普通技能升 7 阻塞：' + OPER_PROGRESS_DETAIL_LABELS.get(detail_code, detail_code)
+                    plan['training_skill'] = 0
+                    plan['training_level'] = 0
                     plan['last_run_at'] = now
                     plan['updated_at'] = now
+                    skill_level_failed_in_run.add(plan['id'])
                     updated_plans.append(plan['id'])
                 continue
-            # Anything reaching skill mastery or beyond PrerequisiteNotMet implies skill_level 7 is satisfied.
-            if detail_code in ('Completed', 'AlreadySatisfied', 'PrerequisiteTraining', 'TrainingRoomBusy',
-                               'ResourceInsufficient', 'FormulaLocked', 'ChipNotCraftable'):
+            if pending_skill_idx is not None and (is_skill_mastery_cb or detail_code == 'TrainingRoomBusy'):
+                pending_skill_level.pop(pending_skill_idx)
+            # Only callbacks proven to come from execute_mastery (past rank >= 7 check) verify skill_level 7.
+            # Keyless ResourceInsufficient / FormulaLocked may originate from execute_skill(7) failing.
+            if ((is_skill_mastery_cb and detail_code in ('Completed', 'AlreadySatisfied', 'PrerequisiteTraining'))
+                    or detail_code == 'TrainingRoomBusy'):
                 plan['skill_level_7_verified'] = True
+                skill_level_verified_in_run.add(plan['id'])
             skill_vec = details_obj.get('skill_mastery')
             if not isinstance(skill_vec, list):
                 skill_vec = item.get('skill_mastery')
@@ -1530,6 +1790,7 @@ def record_mastery_results(config_dir, catalog_path, details_list, *, summary=No
                 if plan.get('training_skill') == skill_idx + 1 and plan.get('training_level', 0) <= cur[skill_idx]:
                     plan['training_skill'] = 0
                     plan['training_level'] = 0
+                    plan['training_started_at'] = ''
                     if plan.get('status') == 'training':
                         plan['status'] = 'pending'
             elif detail_code in ('Completed', 'PrerequisiteTraining') and skill_idx >= 0:
@@ -1537,6 +1798,7 @@ def record_mastery_results(config_dir, catalog_path, details_list, *, summary=No
                 plan['current_mastery'] = cur
                 plan['training_skill'] = skill_idx + 1
                 plan['training_level'] = min(3, skill_val)
+                plan['training_started_at'] = now
                 plan['status'] = 'training'
                 plan['status_detail'] = detail_code
                 plan['status_label'] = f'{skill_idx + 1} 技能专精 {skill_val} 训练已启动'
@@ -1550,7 +1812,13 @@ def record_mastery_results(config_dir, catalog_path, details_list, *, summary=No
             elif detail_code in ('ResourceInsufficient', 'FormulaLocked', 'PrerequisiteNotMet',
                                  'ChipNotCraftable', 'OperatorNotFound', 'RecognitionFailed',
                                  'Unsupported', 'Interrupt'):
-                if detail_code == 'RecognitionFailed' and plan['id'] in advanced_in_run:
+                if detail_code == 'PrerequisiteNotMet':
+                    if plan.get('auto_skill_level_7', True) and plan['id'] not in skill_level_verified_in_run:
+                        plan['skill_level_7_verified'] = False
+                if detail_code == 'PrerequisiteNotMet' and plan['id'] in skill_level_failed_in_run:
+                    # Keep the more specific skill_level 7 failure reason from earlier in this run.
+                    pass
+                elif detail_code == 'RecognitionFailed' and plan['id'] in advanced_in_run:
                     if plan.get('status') != 'training':
                         plan['status'] = 'partial'
                         plan['status_detail'] = 'AlreadySatisfied'
@@ -1561,6 +1829,7 @@ def record_mastery_results(config_dir, catalog_path, details_list, *, summary=No
                     plan['status_label'] = OPER_PROGRESS_DETAIL_LABELS.get(detail_code, detail_code or result_code)
                     plan['training_skill'] = 0
                     plan['training_level'] = 0
+                    plan['training_started_at'] = ''
             targets = plan.get('skill_mastery', [0, 0, 0])
             all_satisfied = (
                 any(t > 0 for t in targets)
@@ -1574,6 +1843,7 @@ def record_mastery_results(config_dir, catalog_path, details_list, *, summary=No
                 plan['status_label'] = '全部目标专精已达成'
                 plan['training_skill'] = 0
                 plan['training_level'] = 0
+                plan['training_started_at'] = ''
             elif detail_code == 'AlreadySatisfied' and plan.get('status') not in ('training', 'blocked', 'busy'):
                 plan['status'] = 'partial'
                 plan['status_detail'] = detail_code
@@ -1749,10 +2019,95 @@ def _pending_mastery_notifications(payload):
     return result
 
 
+NOTIFICATION_RETENTION_DAYS = 90
+NOTIFICATION_SOFT_CAP = 256
+NOTIFICATION_CAP_MIN_AGE_DAYS = 60
+_ELITE_NOTIFICATION_TAGS = ('promoted', 'blocked')
+_MASTERY_NOTIFICATION_TAGS = ('completed', 'training', 'busy', 'blocked', 'partial')
+
+
+def _pinned_notification_keys(state):
+    pinned = set()
+    for goal in state.get('goals') or []:
+        if not isinstance(goal, dict):
+            continue
+        if all(
+            k in goal
+            for k in ('id', 'operator_id', 'current_elite', 'current_level', 'target_elite', 'target_level')
+        ):
+            base = _notification_key(goal)
+            pinned.add(base)
+            pinned.add(hashlib.sha256(('achieved:' + base).encode()).hexdigest())
+        for tag in _ELITE_NOTIFICATION_TAGS:
+            pinned.add(_elite_notification_key(goal, tag))
+    mastery = state.get('mastery') if isinstance(state.get('mastery'), dict) else {}
+    for plan in mastery.get('plans') or []:
+        if not isinstance(plan, dict):
+            continue
+        for tag in _MASTERY_NOTIFICATION_TAGS:
+            pinned.add(_mastery_notification_key(plan, tag))
+    return pinned
+
+
+def _parse_notification_time(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.strip().replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _prune_notifications(state, *, now=None):
+    notifications = state.get('notifications')
+    if not isinstance(notifications, dict) or not notifications:
+        return 0
+    current = now if isinstance(now, datetime) else datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    else:
+        current = current.astimezone(timezone.utc)
+
+    pinned = _pinned_notification_keys(state)
+    cutoff_90 = current - timedelta(days=NOTIFICATION_RETENTION_DAYS)
+    cutoff_60 = current - timedelta(days=NOTIFICATION_CAP_MIN_AGE_DAYS)
+
+    removed = 0
+    expired_keys = []
+    for key, ts in notifications.items():
+        if key in pinned:
+            continue
+        dt = _parse_notification_time(ts)
+        if dt is not None and dt <= cutoff_90:
+            expired_keys.append(key)
+    for key in expired_keys:
+        notifications.pop(key, None)
+        removed += 1
+
+    if len(notifications) > NOTIFICATION_SOFT_CAP:
+        candidates = []
+        for key, ts in notifications.items():
+            if key in pinned:
+                continue
+            dt = _parse_notification_time(ts)
+            if dt is not None and dt < cutoff_60:
+                candidates.append((dt, key))
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        excess = len(notifications) - NOTIFICATION_SOFT_CAP
+        for _dt, key in candidates[:excess]:
+            notifications.pop(key, None)
+            removed += 1
+    return removed
+
+
 def mark_notified(config_dir, key):
     if not isinstance(key, str) or not re.fullmatch(r'[0-9a-f]{64}', key):
         raise ValueError('通知标识无效')
     with _state_lock(config_dir):
         state = load_state(config_dir)
         state['notifications'][key] = _now()
+        _prune_notifications(state)
         _write(config_dir, state)

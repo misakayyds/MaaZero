@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -36,7 +38,16 @@ var allowedProjectExtensions = map[string]bool{
 	".sh":   true,
 	".js":   true,
 	".json": true,
+	".css":  true,
 }
+
+// allowedProjectAssetDirs allowlists single-level static asset subdirectories
+// inside a distributed project component (currently only offline WebUI fonts).
+var allowedProjectAssetDirs = map[string]map[string]bool{
+	"fonts": {".woff2": true},
+}
+
+var woff2Magic = []byte("wOF2")
 
 // deviceHelperNames are the scripts that must never travel with a distribution
 // runtime: they disable OPLUS HALs, drive charging/Wi-Fi, manage Android
@@ -84,9 +95,9 @@ func ScanProjectDir(dir string) error {
 }
 
 // scanProjectDir validates the immutable project component of a bundle. The
-// project is flat (maa-run.sh and friends deploy straight into /root/maa-scripts),
-// allowlisted to the four runtime file kinds, LF-only and free of credentials,
-// device helpers and patch leftovers.
+// project is flat except for the single-level fonts/ static asset directory,
+// allowlisted to the runtime text kinds plus woff2 fonts, LF-only for text
+// files, and free of credentials, device helpers and patch leftovers.
 func scanProjectDir(dir string) ([]projectFile, error) {
 	if err := checkAbsPath("project component", dir); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUnsafeProject, err)
@@ -118,11 +129,62 @@ func scanProjectDir(dir string) ([]projectFile, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%w: %s: %v", ErrUnsafeProject, name, err)
 		}
-		if entry.IsDir() {
-			return nil, fmt.Errorf("%w: project component must be flat, %s is a directory", ErrUnsafeProject, name)
-		}
 		if entry.Mode()&os.ModeSymlink != 0 {
 			return nil, fmt.Errorf("%w: project component must not contain links, %s is one", ErrUnsafeProject, name)
+		}
+		if entry.IsDir() {
+			allowedExts, ok := allowedProjectAssetDirs[name]
+			if !ok {
+				return nil, fmt.Errorf("%w: project component must be flat (only fonts/ asset directory is allowed), %s is a directory", ErrUnsafeProject, name)
+			}
+			childNames, err := readDirNames(root, name)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %s: %v", ErrUnsafeProject, name, err)
+			}
+			for _, childName := range childNames {
+				rel := path.Join(name, childName)
+				childEntry, err := root.Lstat(filepath.FromSlash(rel))
+				if err != nil {
+					return nil, fmt.Errorf("%w: %s: %v", ErrUnsafeProject, rel, err)
+				}
+				if childEntry.Mode()&os.ModeSymlink != 0 {
+					return nil, fmt.Errorf("%w: project component must not contain links, %s is one", ErrUnsafeProject, rel)
+				}
+				if childEntry.IsDir() {
+					return nil, fmt.Errorf("%w: project asset directory %s must be single-level, %s is a directory", ErrUnsafeProject, name, rel)
+				}
+				if !childEntry.Mode().IsRegular() {
+					return nil, fmt.Errorf("%w: project component entry %s is not a regular file", ErrUnsafeProject, rel)
+				}
+				if isForbiddenBundleName(childName) {
+					return nil, fmt.Errorf("%w: %s must not be part of a distributed project", ErrUnsafeProject, rel)
+				}
+				ext := strings.ToLower(filepath.Ext(childName))
+				if !allowedExts[ext] {
+					return nil, fmt.Errorf("%w: %s is not an allowlisted asset file in %s/", ErrUnsafeProject, rel, name)
+				}
+				data, err := readFileLimited(root, rel, maxProjectFileBytes)
+				if err != nil {
+					return nil, fmt.Errorf("%w: %s: %v", ErrUnsafeProject, rel, err)
+				}
+				if len(data) == 0 {
+					return nil, fmt.Errorf("%w: %s is empty", ErrUnsafeProject, rel)
+				}
+				if ext == ".woff2" && (len(data) < len(woff2Magic) || !bytes.Equal(data[:len(woff2Magic)], woff2Magic)) {
+					return nil, fmt.Errorf("%w: %s has invalid woff2 header", ErrUnsafeProject, rel)
+				}
+				total += int64(len(data))
+				if total > maxProjectBytes {
+					return nil, fmt.Errorf("%w: project component exceeds %d bytes", ErrUnsafeProject, maxProjectBytes)
+				}
+				if len(files)+1 > maxProjectFiles {
+					return nil, fmt.Errorf("%w: project component exceeds %d files", ErrUnsafeProject, maxProjectFiles)
+				}
+				sum := sha256.Sum256(data)
+				files = append(files, projectFile{Name: rel, SHA256: hex.EncodeToString(sum[:]), Size: int64(len(data))})
+				contents[rel] = data
+			}
+			continue
 		}
 		if !entry.Mode().IsRegular() {
 			return nil, fmt.Errorf("%w: project component entry %s is not a regular file", ErrUnsafeProject, name)
@@ -131,7 +193,7 @@ func scanProjectDir(dir string) ([]projectFile, error) {
 			return nil, fmt.Errorf("%w: %s must not be part of a distributed project", ErrUnsafeProject, name)
 		}
 		if !allowedProjectExtensions[strings.ToLower(filepath.Ext(name))] {
-			return nil, fmt.Errorf("%w: %s is not an allowlisted project file (.py, .sh, .js, .json)", ErrUnsafeProject, name)
+			return nil, fmt.Errorf("%w: %s is not an allowlisted project file (.py, .sh, .js, .json, .css)", ErrUnsafeProject, name)
 		}
 		data, err := readFileLimited(root, name, maxProjectFileBytes)
 		if err != nil {
@@ -147,10 +209,14 @@ func scanProjectDir(dir string) ([]projectFile, error) {
 		if total > maxProjectBytes {
 			return nil, fmt.Errorf("%w: project component exceeds %d bytes", ErrUnsafeProject, maxProjectBytes)
 		}
+		if len(files)+1 > maxProjectFiles {
+			return nil, fmt.Errorf("%w: project component exceeds %d files", ErrUnsafeProject, maxProjectFiles)
+		}
 		sum := sha256.Sum256(data)
 		files = append(files, projectFile{Name: name, SHA256: hex.EncodeToString(sum[:]), Size: int64(len(data))})
 		contents[name] = data
 	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
 	for _, required := range requiredProjectFiles {
 		if _, ok := contents[required]; !ok {
 			return nil, fmt.Errorf("%w: project component is missing %s", ErrUnsafeProject, required)

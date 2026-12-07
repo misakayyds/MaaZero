@@ -1,8 +1,11 @@
 """Cached medicine evidence and last activity opportunity; never starts the game."""
 import argparse
+from contextlib import contextmanager
+import inspect
 import json
 import os
 import sys
+import threading
 import tomllib
 from collections import deque
 from copy import deepcopy
@@ -26,6 +29,72 @@ def _resolve_medicine_paths():
 
 
 ACTIVITY_FILE, ITEM_FILE, CORE_LOG = _resolve_medicine_paths()
+
+_LOCK_REGISTRY_GUARD=threading.Lock()
+_PATH_LOCKS={}
+_LOCK_STATE=threading.local()
+
+
+def _thread_lock_for(lock_path):
+    key=str(Path(lock_path).resolve())
+    with _LOCK_REGISTRY_GUARD:
+        lock=_PATH_LOCKS.get(key)
+        if lock is None:
+            lock=threading.RLock()
+            _PATH_LOCKS[key]=lock
+        return key,lock
+
+
+@contextmanager
+def _medicine_lock(config_dir):
+    """Thread- and process-safe L4 lock on <config_dir>/medicine.lock (never acquire L3 inside L4)."""
+    directory=Path(config_dir)
+    directory.mkdir(parents=True,exist_ok=True)
+    lock_path=directory/'medicine.lock'
+    key,rlock=_thread_lock_for(lock_path)
+    with rlock:
+        depths=getattr(_LOCK_STATE,'depths',None)
+        if depths is None:
+            depths={}
+            _LOCK_STATE.depths=depths
+        depth=depths.get(key,0)
+        if depth>0:
+            depths[key]=depth+1
+            try:
+                yield
+            finally:
+                depths[key]=depth
+            return
+        handle=lock_path.open('a+b')
+        locked=False
+        try:
+            if os.name=='nt':
+                import msvcrt
+                handle.seek(0,os.SEEK_END)
+                if handle.tell()==0:
+                    handle.write(b'0')
+                    handle.flush()
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(),msvcrt.LK_LOCK,1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(),fcntl.LOCK_EX)
+            locked=True
+            depths[key]=1
+            yield
+        finally:
+            if locked:
+                depths.pop(key,None)
+                try:
+                    if os.name=='nt':
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(),msvcrt.LK_UNLCK,1)
+                    else:
+                        fcntl.flock(handle.fileno(),fcntl.LOCK_UN)
+                finally:
+                    handle.close()
+            else:
+                handle.close()
 
 
 def _resolve_client_type(config_dir):
@@ -63,47 +132,66 @@ def settings(config_dir):
     return {'enabled':enabled,'threshold':threshold}
 
 
+def _apply_cultivation_medicine_mode(config_dir, enabled, cult_svc, *, state=None):
+    if state is None:
+        state=cult_svc.load_state(config_dir)
+    cur_mode=state['settings'].get('medicine_mode','expire_only')
+    next_mode=('strict_none' if not enabled
+               else ('cultivation_all' if cur_mode=='cultivation_all' else 'expire_only'))
+    if state['settings'].get('medicine_mode')!=next_mode:
+        state['settings']['medicine_mode']=next_mode
+        state['revision']+=1
+        cult_svc._write(config_dir,state)
+    return state
+
+
 def _sync_cultivation_medicine_mode(config_dir, enabled):
     cult_path=Path(config_dir)/'cultivation/state.json'
     if not cult_path.exists():
         return
-    try:
-        import maa_cultivation_service as cult_svc
-        with cult_svc._state_lock(config_dir):
-            try:
-                state=cult_svc.load_state(config_dir)
-                cur_mode=state['settings'].get('medicine_mode','expire_only')
-                next_mode=('strict_none' if not enabled
-                           else ('cultivation_all' if cur_mode=='cultivation_all' else 'expire_only'))
-                if state['settings'].get('medicine_mode')!=next_mode:
-                    state['settings']['medicine_mode']=next_mode
-                    state['revision']+=1
-                    cult_svc._write(config_dir,state)
-                return
-            except ValueError:
-                pass
-    except Exception:
-        pass
-    try:
-        raw=read_json(cult_path)
-        if isinstance(raw.get('settings'),dict):
-            cur_mode=raw['settings'].get('medicine_mode','expire_only')
-            raw['settings']['medicine_mode']=('strict_none' if not enabled
-                else ('cultivation_all' if cur_mode=='cultivation_all' else 'expire_only'))
-            write_json(cult_path,raw)
-    except Exception:
-        pass
+    import maa_cultivation_service as cult_svc
+    with cult_svc._state_lock(config_dir):
+        if not cult_path.exists():
+            return
+        _apply_cultivation_medicine_mode(config_dir,enabled,cult_svc)
 
 
-def update_settings(config_dir, body):
+def update_settings(config_dir, body, *, activity_data=None):
     if not isinstance(body,dict) or set(body)-{'enabled','threshold'}:
         raise ValueError('仅支持启用与材料阈值')
-    current=settings(config_dir)
-    current.update(body)
-    if type(current['enabled']) is not bool or type(current['threshold']) is not int or not 0<=current['threshold']<=9999:
+    if 'enabled' in body and type(body['enabled']) is not bool:
         raise ValueError('启用必须为布尔值，阈值必须为0至9999的整数')
-    write_json(Path(config_dir)/'medicine-plan.json',current)
-    _sync_cultivation_medicine_mode(config_dir,current['enabled'])
+    if 'threshold' in body and (type(body['threshold']) is not int or not 0<=body['threshold']<=9999):
+        raise ValueError('启用必须为布尔值，阈值必须为0至9999的整数')
+    cult_path=Path(config_dir)/'cultivation/state.json'
+    if cult_path.exists():
+        import maa_cultivation_service as cult_svc
+        with cult_svc._state_lock(config_dir):
+            with _medicine_lock(config_dir):
+                current=settings(config_dir)
+                current.update(body)
+                if type(current['enabled']) is not bool or type(current['threshold']) is not int or not 0<=current['threshold']<=9999:
+                    raise ValueError('启用必须为布尔值，阈值必须为0至9999的整数')
+                state=cult_svc.load_state(config_dir) if cult_path.exists() else None
+                write_json(Path(config_dir)/'medicine-plan.json',current)
+                if state is not None:
+                    _apply_cultivation_medicine_mode(config_dir,current['enabled'],cult_svc,state=state)
+    else:
+        with _medicine_lock(config_dir):
+            current=settings(config_dir)
+            current.update(body)
+            if type(current['enabled']) is not bool or type(current['threshold']) is not int or not 0<=current['threshold']<=9999:
+                raise ValueError('启用必须为布尔值，阈值必须为0至9999的整数')
+            write_json(Path(config_dir)/'medicine-plan.json',current)
+    if activity_data is not None:
+        try:
+            sig=inspect.signature(get_payload)
+            if 'activity_data' in sig.parameters or any(
+                p.kind==inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return get_payload(config_dir,activity_data=activity_data)
+        except (TypeError,ValueError):
+            pass
     return get_payload(config_dir)
 
 
@@ -114,14 +202,17 @@ def load_week(config_dir):
             for day in DAYS}
 
 
-def activity_rules(week, threshold, activity_file, item_file, *, config_dir=None):
-    if Path(activity_file)==ACTIVITY_FILE:
-        try:
-            activity_data=get_activity(activity_file, config_dir=config_dir)[0]
-        except TypeError:
-            activity_data=get_activity(activity_file)[0]
-    else:
-        activity_data=read_json(activity_file)
+def activity_rules(week, threshold, activity_file, item_file, *, activity_data=None, config_dir=None):
+    if activity_data is None:
+        if Path(activity_file)==ACTIVITY_FILE:
+            try:
+                activity_data=get_activity(activity_file, config_dir=config_dir)[0]
+            except TypeError:
+                activity_data=get_activity(activity_file)[0]
+        else:
+            activity_data=read_json(activity_file)
+    elif not isinstance(activity_data,dict):
+        activity_data={}
     client_type=_resolve_client_type(config_dir)
     region=(client_type if isinstance(activity_data,dict) and isinstance(activity_data.get(client_type),dict) else 'Official')
     catalog=activity_data.get(region,{}).get('sideStoryStage',{})
@@ -189,7 +280,7 @@ def evidence_from_log(log_file=CORE_LOG, since=None):
     return value
 
 
-def get_payload(config_dir, now=None, *, activity_file=ACTIVITY_FILE, item_file=ITEM_FILE):
+def get_payload(config_dir, now=None, *, activity_file=ACTIVITY_FILE, item_file=ITEM_FILE, activity_data=None):
     now=parse_time(now or datetime.now(CN));directory=Path(config_dir)
     config=settings(directory)
     evidence=read_json(directory/'medicine-evidence.json')
@@ -202,7 +293,7 @@ def get_payload(config_dir, now=None, *, activity_file=ACTIVITY_FILE, item_file=
     decision={'action':'disabled','reason':'集中用药未启用'}
     try:
         week=load_week(directory)
-        rules=activity_rules(week,config['threshold'],activity_file,item_file,config_dir=directory)
+        rules=activity_rules(week,config['threshold'],activity_file,item_file,activity_data=activity_data,config_dir=directory)
     except (OSError,ValueError) as error:
         decision={'action':'blocked','reason':f'周计划或活动材料映射不可用：{error}'}
         week={}
@@ -320,104 +411,105 @@ def claim_cultivation_drain(config_dir, now=None, *, started_at=None,
                             priority_mode='cultivation_first',
                             fresh_inventory=None, activity_file=ACTIVITY_FILE,
                             item_file=ITEM_FILE, log_file=CORE_LOG):
-    current_now=parse_time(now or datetime.now(CN))
-    window_ref=parse_time(started_at) if started_at else current_now
-    directory=Path(config_dir)
-    current=settings(directory)
-    if not current['enabled']:
-        return {'action':'disabled','expiring_count':0,'reason':'集中用药未启用'}
-    observation=evidence_from_log(log_file)
-    cached=read_json(directory/'medicine-evidence.json')
-    attempt=read_json(directory/'medicine-attempt.json')
-    orphaned_binding=bool(cached.get('attempt_started_at') and not attempt)
-    if observation and not orphaned_binding and (not cached or parse_time(observation['observed_at'])>parse_time(cached['observed_at'])):
-        write_json(directory/'medicine-evidence.json',observation)
-        cached=observation
-    evidence=cached
-    if evidence.get('attempt_started_at') and not attempt:
-        return {'action':'blocked','expiring_count':0,'reason':'药证据已有用药绑定但执行账本缺失，禁止重放'}
-    if attempt.get('status')=='attempted':
-        return {'action':'blocked','expiring_count':0,'reason':'上次集中用药没有可靠结束记录，禁止重放'}
-    if not evidence.get('accurate') or not evidence.get('expires_at') or not evidence.get('remaining_count',0):
-        return {'action':'blocked','expiring_count':0,'reason':'缺少可用药期限证据，平时仅用自然理智'}
-    if parse_time(evidence['observed_at'])>current_now:
-        return {'action':'blocked','expiring_count':0,'reason':'药期限证据时间异常，禁止自动用药'}
-    expires_at=_earliest_unexpired_expiry(evidence,current_now)
-    if expires_at is None:
-        return {'action':'blocked','expiring_count':0,'reason':'药期限证据已过期，等待普通刷取重新识别'}
+    with _medicine_lock(config_dir):
+        current_now=parse_time(now or datetime.now(CN))
+        window_ref=parse_time(started_at) if started_at else current_now
+        directory=Path(config_dir)
+        current=settings(directory)
+        if not current['enabled']:
+            return {'action':'disabled','expiring_count':0,'reason':'集中用药未启用'}
+        observation=evidence_from_log(log_file)
+        cached=read_json(directory/'medicine-evidence.json')
+        attempt=read_json(directory/'medicine-attempt.json')
+        orphaned_binding=bool(cached.get('attempt_started_at') and not attempt)
+        if observation and not orphaned_binding and (not cached or parse_time(observation['observed_at'])>parse_time(cached['observed_at'])):
+            write_json(directory/'medicine-evidence.json',observation)
+            cached=observation
+        evidence=cached
+        if evidence.get('attempt_started_at') and not attempt:
+            return {'action':'blocked','expiring_count':0,'reason':'药证据已有用药绑定但执行账本缺失，禁止重放'}
+        if attempt.get('status')=='attempted':
+            return {'action':'blocked','expiring_count':0,'reason':'上次集中用药没有可靠结束记录，禁止重放'}
+        if not evidence.get('accurate') or not evidence.get('expires_at') or not evidence.get('remaining_count',0):
+            return {'action':'blocked','expiring_count':0,'reason':'缺少可用药期限证据，平时仅用自然理智'}
+        if parse_time(evidence['observed_at'])>current_now:
+            return {'action':'blocked','expiring_count':0,'reason':'药期限证据时间异常，禁止自动用药'}
+        expires_at=_earliest_unexpired_expiry(evidence,current_now)
+        if expires_at is None:
+            return {'action':'blocked','expiring_count':0,'reason':'药期限证据已过期，等待普通刷取重新识别'}
 
-    slot_start=window_ref.replace(hour=2,minute=0,second=0,microsecond=0)
-    in_0200_window=bool(slot_start<=window_ref<slot_start+timedelta(minutes=30))
-    min_exp_bound=None
-    stale_pre_attempt=False
-    if attempt and attempt.get('started_at'):
-        attempt_started=parse_time(attempt['started_at'])
-        attempt_end=parse_time(attempt.get('finished_at') or attempt['started_at'])
-        ev_observed=parse_time(evidence['observed_at'])
-        attempt_slot_start=attempt_started.replace(hour=2,minute=0,second=0,microsecond=0)
-        if attempt_slot_start<=window_ref<attempt_slot_start+timedelta(hours=3) and ev_observed<=attempt_end:
-            return {'action':'done','expiring_count':0,'reason':'当前药批次已完成集中清药，禁止重复吃药'}
-        deducted_raw=evidence.get('blind_deducted_since')
-        deducted_for_attempt=False
-        if deducted_raw:
-            try:
-                deducted_for_attempt=parse_time(deducted_raw)>=attempt_slot_start
-            except ValueError:
-                deducted_for_attempt=False
-        stale_pre_attempt=bool(ev_observed<attempt_started and not deducted_for_attempt)
-        if stale_pre_attempt:
-            raw_cutoff=attempt.get('drain_cutoff')
-            min_exp_bound=(
-                parse_time(raw_cutoff)
-                if raw_cutoff
-                else attempt_slot_start+timedelta(hours=27)
-            )
+        slot_start=window_ref.replace(hour=2,minute=0,second=0,microsecond=0)
+        in_0200_window=bool(slot_start<=window_ref<slot_start+timedelta(minutes=30))
+        min_exp_bound=None
+        stale_pre_attempt=False
+        if attempt and attempt.get('started_at'):
+            attempt_started=parse_time(attempt['started_at'])
+            attempt_end=parse_time(attempt.get('finished_at') or attempt['started_at'])
+            ev_observed=parse_time(evidence['observed_at'])
+            attempt_slot_start=attempt_started.replace(hour=2,minute=0,second=0,microsecond=0)
+            if attempt_slot_start<=window_ref<attempt_slot_start+timedelta(hours=3) and ev_observed<=attempt_end:
+                return {'action':'done','expiring_count':0,'reason':'当前药批次已完成集中清药，禁止重复吃药'}
+            deducted_raw=evidence.get('blind_deducted_since')
+            deducted_for_attempt=False
+            if deducted_raw:
+                try:
+                    deducted_for_attempt=parse_time(deducted_raw)>=attempt_slot_start
+                except ValueError:
+                    deducted_for_attempt=False
+            stale_pre_attempt=bool(ev_observed<attempt_started and not deducted_for_attempt)
+            if stale_pre_attempt:
+                raw_cutoff=attempt.get('drain_cutoff')
+                min_exp_bound=(
+                    parse_time(raw_cutoff)
+                    if raw_cutoff
+                    else attempt_slot_start+timedelta(hours=27)
+                )
 
-    if not in_0200_window:
-        return {'action':'wait','expiring_count':0,'reason':'非02:00临期清药窗口，仅用自然理智'}
+        if not in_0200_window:
+            return {'action':'wait','expiring_count':0,'reason':'非02:00临期清药窗口，仅用自然理智'}
 
-    next_0200_finish=(slot_start+timedelta(days=1))+timedelta(hours=3)
-    due_before_tomorrow=_expiring_batches_count(
-        evidence,current_now,cutoff=next_0200_finish,min_expires_at=min_exp_bound
-    )
-    if due_before_tomorrow<=0:
-        if stale_pre_attempt:
-            return {'action':'done','expiring_count':0,'reason':'当前药批次已完成集中清药，禁止重复吃药'}
-        return {'action':'wait','expiring_count':0,'reason':'理智药尚未进入临期清药场次，本轮仅用自然理智'}
+        next_0200_finish=(slot_start+timedelta(days=1))+timedelta(hours=3)
+        due_before_tomorrow=_expiring_batches_count(
+            evidence,current_now,cutoff=next_0200_finish,min_expires_at=min_exp_bound
+        )
+        if due_before_tomorrow<=0:
+            if stale_pre_attempt:
+                return {'action':'done','expiring_count':0,'reason':'当前药批次已完成集中清药，禁止重复吃药'}
+            return {'action':'wait','expiring_count':0,'reason':'理智药尚未进入临期清药场次，本轮仅用自然理智'}
 
-    slots=[]
-    act_decision=None
-    try:
-        week=load_week(directory)
-        rules=activity_rules(week,current['threshold'],activity_file,item_file,config_dir=directory)
-        slots=plan_opportunities(week,rules,now=window_ref,expires_at=expires_at)
-        inv_items=dict(fresh_inventory) if isinstance(fresh_inventory,dict) else {}
-        act_decision=select_drain(slots,inv_items,fresh=isinstance(fresh_inventory,dict),now=window_ref,completed=False)
-    except Exception:
+        slots=[]
         act_decision=None
+        try:
+            week=load_week(directory)
+            rules=activity_rules(week,current['threshold'],activity_file,item_file,config_dir=directory)
+            slots=plan_opportunities(week,rules,now=window_ref,expires_at=expires_at)
+            inv_items=dict(fresh_inventory) if isinstance(fresh_inventory,dict) else {}
+            act_decision=select_drain(slots,inv_items,fresh=isinstance(fresh_inventory,dict),now=window_ref,completed=False)
+        except Exception:
+            act_decision=None
 
-    expiring_count=due_before_tomorrow
-    if act_decision and act_decision.get('action')=='drain':
-        decision={**act_decision,'expiring_count':expiring_count,
-                  'reason':'培养接管临期清药场次（先按优先级分配自然理智与临期药）'}
-    else:
-        decision={'action':'drain','expiring_count':expiring_count,
-                  'reason':'理智药到期前最后02:00清药场次（培养接管按优先级消耗临期药）'}
+        expiring_count=due_before_tomorrow
+        if act_decision and act_decision.get('action')=='drain':
+            decision={**act_decision,'expiring_count':expiring_count,
+                      'reason':'培养接管临期清药场次（先按优先级分配自然理智与临期药）'}
+        else:
+            decision={'action':'drain','expiring_count':expiring_count,
+                      'reason':'理智药到期前最后02:00清药场次（培养接管按优先级消耗临期药）'}
 
-    attempt_ts=window_ref.isoformat()
-    bound_evidence={**evidence,'attempt_started_at':attempt_ts}
-    write_json(directory/'medicine-evidence.json',bound_evidence)
-    write_json(directory/'medicine-attempt.json',{
-        **decision,
-        'started_at':attempt_ts,
-        'drain_cutoff':next_0200_finish.isoformat(),
-        'status':'attempted',
-        'evidence_observed_at':evidence.get('observed_at'),
-        'expires_at':expires_at.isoformat(),
-        'confirmed_used':0,
-    })
-    write_json(directory/'medicine-decision.json',{**decision,'decided_at':current_now.isoformat(),'slots':slots})
-    return decision
+        attempt_ts=window_ref.isoformat()
+        write_json(directory/'medicine-attempt.json',{
+            **decision,
+            'started_at':attempt_ts,
+            'drain_cutoff':next_0200_finish.isoformat(),
+            'status':'attempted',
+            'evidence_observed_at':evidence.get('observed_at'),
+            'expires_at':expires_at.isoformat(),
+            'confirmed_used':0,
+        })
+        bound_evidence={**evidence,'attempt_started_at':attempt_ts}
+        write_json(directory/'medicine-evidence.json',bound_evidence)
+        write_json(directory/'medicine-decision.json',{**decision,'decided_at':current_now.isoformat(),'slots':slots})
+        return decision
 
 
 def needs_observation(evidence, now):
@@ -430,47 +522,73 @@ def needs_observation(evidence, now):
 
 
 def prepare(config_dir, source, dest, *, now=None, activity_file=ACTIVITY_FILE, item_file=ITEM_FILE, log_file=CORE_LOG):
-    now=parse_time(now or datetime.now(CN));directory=Path(config_dir)
-    current=settings(directory)
-    if not current['enabled']:
-        return {'action':'disabled','reason':'集中用药未启用'}
-    observation=evidence_from_log(log_file)
-    cached=read_json(directory/'medicine-evidence.json')
-    orphaned_binding=bool(cached.get('attempt_started_at') and not read_json(directory/'medicine-attempt.json'))
-    if observation and not orphaned_binding and (not cached or parse_time(observation['observed_at'])>parse_time(cached['observed_at'])):
-        write_json(directory/'medicine-evidence.json',observation)
-    payload=get_payload(directory,now,activity_file=activity_file,item_file=item_file)
-    decision=payload['decision']
-    original=load_tasks_strict(Path(source))
-    # The activity guard already resolved the file that actually runs. A fallback must never get drugs.
-    if decision['action']=='drain' and farm_stage(original,now)!=decision['stage']:
-        decision={'action':'blocked','reason':'实际任务已回落或关卡不匹配，禁止集中用药'}
-    result=prepare_fights(original,decision,now)
-    # Without usable evidence, retain ONLY the pre-existing <=1-day expiry observation path.
-    # Core opens the medicine panel only when medicine or expire-days is nonzero.
-    # This never increases an existing ordinary medicine allowance.
-    if needs_observation(payload['evidence'],now):
-        stage=farm_stage(original,now)
-        for old,new in zip(original,result):
-            params=effective_params(old,now) if old.get('type')=='Fight' else None
-            if params is not None and params.get('stage')==stage and stage:
-                expiry=params.get('medicine_expire_days',0)
-                if type(expiry) is int and expiry>0:
-                    new['params']['medicine_expire_days']=min(expiry,1)
-                    decision={**decision,'reason':decision['reason']+'；保留原有1天内到期药兜底以取得后续识别'}
-                break
-    document=tomllib.loads(Path(source).read_text(encoding='utf-8'))
-    header='\n'.join(f'{key} = {_toml_val(value)}' for key,value in document.items() if key not in ('tasks','disabled_tasks'))
-    atomic_write_text(Path(dest),header+'\n'+render_tasks(result))
-    load_tasks_strict(Path(dest))
-    if decision['action']=='drain':
-        bound_evidence={**payload['evidence'],'attempt_started_at':now.isoformat()}
-        write_json(directory/'medicine-evidence.json',bound_evidence)
-        write_json(directory/'medicine-attempt.json',{**decision,'started_at':now.isoformat(),'status':'attempted',
-                   'evidence_observed_at':payload['evidence'].get('observed_at'),
-                   'expires_at':payload['evidence'].get('expires_at'),'confirmed_used':0})
-    write_json(directory/'medicine-decision.json',{**decision,'decided_at':now.isoformat(),'slots':payload['slots']})
-    return decision
+    with _medicine_lock(config_dir):
+        now=parse_time(now or datetime.now(CN));directory=Path(config_dir)
+        current=settings(directory)
+        if not current['enabled']:
+            return {'action':'disabled','reason':'集中用药未启用'}
+        observation=evidence_from_log(log_file)
+        cached=read_json(directory/'medicine-evidence.json')
+        orphaned_binding=bool(cached.get('attempt_started_at') and not read_json(directory/'medicine-attempt.json'))
+        if observation and not orphaned_binding and (not cached or parse_time(observation['observed_at'])>parse_time(cached['observed_at'])):
+            write_json(directory/'medicine-evidence.json',observation)
+        payload=get_payload(directory,now,activity_file=activity_file,item_file=item_file)
+        decision=payload['decision']
+        original=load_tasks_strict(Path(source))
+        actual_stage=farm_stage(original,now)
+        # The activity guard or maa_activity_agent already resolved the file that actually runs.
+        # A fallback must never get drugs, EXCEPT when maa_activity_agent intentionally selected
+        # a different open SideStory T3 farm stage (e.g. DS-6 lowest net-stock vs DS-7).
+        if decision['action']=='drain' and actual_stage!=decision['stage']:
+            ag_allowed=False
+            if actual_stage:
+                try:
+                    import maa_activity_agent
+                    ag_plan=maa_activity_agent.evaluate_event_plan(
+                        config_dir=directory,
+                        activity_file=activity_file,
+                        now=now,
+                    )
+                    ag_dec=ag_plan.get('decision') or {}
+                    if ag_dec.get('action')=='farm' and ag_dec.get('selected_stage')==actual_stage:
+                        decision={
+                            **decision,
+                            'stage':actual_stage,
+                            'item_id':ag_dec.get('selected_item_id',decision.get('item_id','')),
+                            'material_name':ag_dec.get('selected_item_name',decision.get('material_name','')),
+                        }
+                        ag_allowed=True
+                except Exception:
+                    ag_allowed=False
+            if not ag_allowed:
+                decision={'action':'blocked','reason':'实际任务已回落或关卡不匹配，禁止集中用药'}
+        result=prepare_fights(original,decision,now)
+        # Without usable evidence, retain ONLY the pre-existing <=1-day expiry observation path.
+        # Core opens the medicine panel only when medicine or expire-days is nonzero.
+        # This never increases an existing ordinary medicine allowance.
+        if needs_observation(payload['evidence'],now):
+            stage=farm_stage(original,now)
+            for old,new in zip(original,result):
+                params=effective_params(old,now) if old.get('type')=='Fight' else None
+                if params is not None and params.get('stage')==stage and stage:
+                    expiry=params.get('medicine_expire_days',0)
+                    if type(expiry) is int and expiry>0:
+                        new['params']['medicine_expire_days']=min(expiry,1)
+                        decision={**decision,'reason':decision['reason']+'；保留原有1天内到期药兜底以取得后续识别'}
+                    break
+        document=tomllib.loads(Path(source).read_text(encoding='utf-8'))
+        header='\n'.join(f'{key} = {_toml_val(value)}' for key,value in document.items() if key not in ('tasks','disabled_tasks'))
+        atomic_write_text(Path(dest),header+'\n'+render_tasks(result))
+        load_tasks_strict(Path(dest))
+        if decision['action']=='drain':
+            attempt_ts=now.isoformat()
+            write_json(directory/'medicine-attempt.json',{**decision,'started_at':attempt_ts,'status':'attempted',
+                       'evidence_observed_at':payload['evidence'].get('observed_at'),
+                       'expires_at':payload['evidence'].get('expires_at'),'confirmed_used':0})
+            bound_evidence={**payload['evidence'],'attempt_started_at':attempt_ts}
+            write_json(directory/'medicine-evidence.json',bound_evidence)
+        write_json(directory/'medicine-decision.json',{**decision,'decided_at':now.isoformat(),'slots':payload['slots']})
+        return decision
 
 
 def _deduct_blind_use_from_cached_batches(cached, evidence, *, since_dt):
@@ -548,37 +666,38 @@ def _deduct_blind_use_from_cached_batches(cached, evidence, *, since_dt):
 
 
 def finish(config_dir, started_at, exit_code, log_file=CORE_LOG):
-    directory=Path(config_dir)
-    started_dt=parse_time(started_at)
-    attempt=read_json(directory/'medicine-attempt.json')
-    cached=read_json(directory/'medicine-evidence.json')
-    evidence=evidence_from_log(log_file,since=started_dt)
-    matching_attempt=bool(
-        attempt and parse_time(attempt['started_at'])>=started_dt
-    )
-    if evidence:
-        if evidence.get('accurate') is False and evidence.get('confirmed_used',0)>0:
-            preserved=_deduct_blind_use_from_cached_batches(
-                cached,evidence,since_dt=started_dt
-            )
-            if preserved is not None:
-                evidence=preserved
-        if matching_attempt:
-            evidence['attempt_started_at']=attempt['started_at']
-        write_json(directory/'medicine-evidence.json',evidence)
-    if matching_attempt and attempt.get('status') in ('attempted','finished','failed'):
-        if attempt.get('status')=='attempted' or exit_code!=0:
-            attempt.update(
-                finished_at=datetime.now(CN).isoformat(),
-                status='finished' if exit_code==0 else 'failed',
-                exit_code=exit_code,
-            )
-        if evidence is not None:
-            attempt['confirmed_used']=max(
-                int(attempt.get('confirmed_used',0) or 0),
-                int(evidence.get('confirmed_used',0) or 0),
-            )
-        write_json(directory/'medicine-attempt.json',attempt)
+    with _medicine_lock(config_dir):
+        directory=Path(config_dir)
+        started_dt=parse_time(started_at)
+        attempt=read_json(directory/'medicine-attempt.json')
+        cached=read_json(directory/'medicine-evidence.json')
+        evidence=evidence_from_log(log_file,since=started_dt)
+        matching_attempt=bool(
+            attempt and parse_time(attempt['started_at'])>=started_dt
+        )
+        if evidence:
+            if evidence.get('accurate') is False and evidence.get('confirmed_used',0)>0:
+                preserved=_deduct_blind_use_from_cached_batches(
+                    cached,evidence,since_dt=started_dt
+                )
+                if preserved is not None:
+                    evidence=preserved
+            if matching_attempt:
+                evidence['attempt_started_at']=attempt['started_at']
+            write_json(directory/'medicine-evidence.json',evidence)
+        if matching_attempt and attempt.get('status') in ('attempted','finished','failed'):
+            if attempt.get('status')=='attempted' or exit_code!=0:
+                attempt.update(
+                    finished_at=datetime.now(CN).isoformat(),
+                    status='finished' if exit_code==0 else 'failed',
+                    exit_code=exit_code,
+                )
+            if evidence is not None:
+                attempt['confirmed_used']=max(
+                    int(attempt.get('confirmed_used',0) or 0),
+                    int(evidence.get('confirmed_used',0) or 0),
+                )
+            write_json(directory/'medicine-attempt.json',attempt)
 
 
 def summary(config_dir, started_at):

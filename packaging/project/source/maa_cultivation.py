@@ -22,9 +22,22 @@ Stages are restricted to permanently available, conservatively navigable ones.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
+import threading
+import time
 from typing import Any, Iterable, Mapping
+
+DEFAULT_SEED_CATALOG = Path(os.environ.get("MAA_HOME") or Path(__file__).resolve().parent) / "maa-cultivation-data.json"
+_INIT_RUNTIME_CATALOG_CACHE = Path(os.environ.get("MAA_CACHE_DIR") or "/root/.cache/maa") / "maa-cultivation-data.json"
+RUNTIME_CATALOG_CACHE = _INIT_RUNTIME_CATALOG_CACHE
+MIN_RUNTIME_CATALOG_OPERATORS = 300
+
+_CATALOG_CACHE_LOCK = threading.Lock()
+_CATALOG_CACHE: dict[Path, tuple[int, int, int, int, dict[str, Any]]] = {}
+_CATALOG_CACHE_RACILY_CLEAN_NS = 50_000_000
 
 
 SCHEMA_VERSION = 1
@@ -52,27 +65,164 @@ class CatalogError(ValueError):
     """Raised when the offline index is absent, unreadable or malformed."""
 
 
-def load_catalog(path: str | Path) -> dict[str, Any]:
+def clear_catalog_cache() -> None:
+    """Clear the in-memory parsed cultivation catalog cache."""
+    with _CATALOG_CACHE_LOCK:
+        _CATALOG_CACHE.clear()
+
+
+def catalog_version(catalog: Any) -> str:
+    """Return a compact version token for a cultivation catalog snapshot."""
+    if not isinstance(catalog, Mapping):
+        return "::0"
+    source = catalog.get("source")
+    commit = str(source.get("commit") or "") if isinstance(source, Mapping) else ""
+    generated_at = str(catalog.get("generated_at") or "")
+    operators = catalog.get("operators")
+    op_count = len(operators) if isinstance(operators, Mapping) else 0
+    return f"{commit}:{generated_at}:{op_count}"
+
+
+def _read_and_validate_catalog(catalog_path: Path) -> dict[str, Any]:
+    try:
+        resolved = catalog_path.resolve()
+        st = resolved.stat()
+    except FileNotFoundError as error:
+        raise CatalogError(f"培养索引不存在:{catalog_path}") from error
+    except OSError as error:
+        raise CatalogError(f"培养索引不可读:{catalog_path}({error})") from error
+
+    sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    racily_clean = (time.time_ns() - st.st_mtime_ns) > _CATALOG_CACHE_RACILY_CLEAN_NS
+    if racily_clean:
+        with _CATALOG_CACHE_LOCK:
+            cached = _CATALOG_CACHE.get(resolved)
+            if cached is not None and cached[:4] == sig:
+                return cached[4]
+
+    try:
+        raw = resolved.read_text(encoding="utf-8")
+    except FileNotFoundError as error:
+        with _CATALOG_CACHE_LOCK:
+            _CATALOG_CACHE.pop(resolved, None)
+        raise CatalogError(f"培养索引不存在:{catalog_path}") from error
+    except OSError as error:
+        with _CATALOG_CACHE_LOCK:
+            _CATALOG_CACHE.pop(resolved, None)
+        raise CatalogError(f"培养索引不可读:{catalog_path}({error})") from error
+    except UnicodeDecodeError as error:
+        with _CATALOG_CACHE_LOCK:
+            _CATALOG_CACHE.pop(resolved, None)
+        raise CatalogError(f"培养索引编码无效:{catalog_path}") from error
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError as error:
+        with _CATALOG_CACHE_LOCK:
+            _CATALOG_CACHE.pop(resolved, None)
+        raise CatalogError(f"培养索引不是合法 JSON:{catalog_path}") from error
+    try:
+        validated = validate_catalog(value)
+    except CatalogError:
+        with _CATALOG_CACHE_LOCK:
+            _CATALOG_CACHE.pop(resolved, None)
+        raise
+    if racily_clean:
+        with _CATALOG_CACHE_LOCK:
+            _CATALOG_CACHE[resolved] = (sig[0], sig[1], sig[2], sig[3], validated)
+    return validated
+
+
+def _runtime_cache_candidate(catalog_path: Path) -> Path | None:
+    env_override = os.environ.get("MAA_CULTIVATION_CATALOG_CACHE")
+    if env_override == "":
+        return None
+    try:
+        if catalog_path.resolve() != DEFAULT_SEED_CATALOG.resolve():
+            return None
+        if env_override is not None:
+            cache_path = Path(env_override)
+        elif RUNTIME_CATALOG_CACHE != _INIT_RUNTIME_CATALOG_CACHE:
+            cache_path = RUNTIME_CATALOG_CACHE
+        elif os.environ.get("MAA_CACHE_DIR"):
+            cache_path = Path(os.environ["MAA_CACHE_DIR"]) / "maa-cultivation-data.json"
+        else:
+            cache_path = RUNTIME_CATALOG_CACHE
+        if not cache_path.is_file() or cache_path.resolve() == catalog_path.resolve():
+            return None
+        return cache_path
+    except OSError:
+        return None
+
+
+def _parse_generated_at(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _prefer_runtime_cache(
+    cached: Mapping[str, Any],
+    cache_path: Path,
+    seed: Mapping[str, Any],
+    seed_path: Path,
+) -> bool:
+    cached_ops = len(cached.get("operators") or {})
+    seed_ops = len(seed.get("operators") or {})
+    if cached_ops < max(MIN_RUNTIME_CATALOG_OPERATORS, seed_ops):
+        return False
+    if cached_ops > seed_ops:
+        return True
+    cached_at = _parse_generated_at(cached.get("generated_at"))
+    seed_at = _parse_generated_at(seed.get("generated_at"))
+    if cached_at is not None and seed_at is not None:
+        return cached_at >= seed_at
+    try:
+        return cache_path.stat().st_mtime >= seed_path.stat().st_mtime
+    except OSError:
+        return False
+
+
+def load_catalog(path: str | Path, *, use_runtime_cache: bool = True) -> dict[str, Any]:
     """Read and validate the offline cultivation index.
+
+    When loading the default seed catalog, transparently prefer a valid
+    runtime-synced cache (under ``MAA_CACHE_DIR`` / ``/root/.cache/maa/maa-cultivation-data.json``)
+    if it is at least as fresh and complete as the seed (never letting an
+    older/smaller cache mask an upgraded seed), falling back safely on any failure.
 
     Raises :class:`CatalogError` (a ``ValueError``) on any structural problem so
     callers can degrade to "unavailable" instead of planning with bad data.
     """
 
     catalog_path = Path(path)
+    cached: dict[str, Any] | None = None
+    cache_path = _runtime_cache_candidate(catalog_path) if use_runtime_cache else None
+    if cache_path is not None:
+        try:
+            candidate = _read_and_validate_catalog(cache_path)
+            if len(candidate.get("operators") or {}) >= MIN_RUNTIME_CATALOG_OPERATORS:
+                cached = candidate
+        except (CatalogError, OSError):
+            cached = None
+
     try:
-        raw = catalog_path.read_text(encoding="utf-8")
-    except FileNotFoundError as error:
-        raise CatalogError(f"培养索引不存在:{catalog_path}") from error
-    except OSError as error:
-        raise CatalogError(f"培养索引不可读:{catalog_path}({error})") from error
-    except UnicodeDecodeError as error:
-        raise CatalogError(f"培养索引编码无效:{catalog_path}") from error
-    try:
-        value = json.loads(raw)
-    except json.JSONDecodeError as error:
-        raise CatalogError(f"培养索引不是合法 JSON:{catalog_path}") from error
-    return validate_catalog(value)
+        seed = _read_and_validate_catalog(catalog_path)
+    except CatalogError:
+        if cached is not None:
+            return cached
+        raise
+
+    if cached is not None and cache_path is not None and _prefer_runtime_cache(
+        cached, cache_path, seed, catalog_path
+    ):
+        return cached
+    return seed
 
 
 def _require_mapping(value: Any, message: str) -> dict[str, Any]:

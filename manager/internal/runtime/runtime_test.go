@@ -218,6 +218,27 @@ func TestCheckFixtureBundlePasses(t *testing.T) {
 	}
 }
 
+func TestCheckFixtureBundleWithCssAndFontsPasses(t *testing.T) {
+	f := newFixture(t)
+	cssBody := "body { margin: 0; }\n"
+	woff2Body := string([]byte{'w', 'O', 'F', '2', 0x00, '\r', '\n', 0x01, '\r', 0x02})
+	writeTestFile(t, filepath.Join(f.project, "maa-webui.css"), cssBody, 0o644)
+	writeTestFile(t, filepath.Join(f.rootfs, projectRelDir, "maa-webui.css"), cssBody, 0o644)
+	writeTestFile(t, filepath.Join(f.project, "fonts", "lexend-latin.woff2"), woff2Body, 0o644)
+	writeTestFile(t, filepath.Join(f.rootfs, projectRelDir, "fonts", "lexend-latin.woff2"), woff2Body, 0o644)
+
+	a := f.adapter(t, "linux")
+	if err := a.Check(context.Background(), f.bundle); err != nil {
+		t.Fatalf("Check with css and fonts failed: %v", err)
+	}
+
+	// Tampering with materialized font must fail Check
+	writeTestFile(t, filepath.Join(f.rootfs, projectRelDir, "fonts", "lexend-latin.woff2"), "wOF2tampered", 0o644)
+	if err := a.Check(context.Background(), f.bundle); !errors.Is(err, ErrUnsafeProject) {
+		t.Fatalf("Check after font tamper = %v, want ErrUnsafeProject", err)
+	}
+}
+
 func TestCheckRejectsNonLinuxHost(t *testing.T) {
 	if runtime.GOOS == "linux" {
 		t.Skip("only reachable on a non-linux development host")

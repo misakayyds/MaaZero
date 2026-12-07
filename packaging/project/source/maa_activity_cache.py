@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import threading
 import time
 import urllib.request
 
@@ -16,6 +17,7 @@ _CACHE_ROOT = Path(
 DEFAULT_CACHE = _CACHE_ROOT / 'StageActivityV2.json'
 MAX_AGE=3600
 MAX_BYTES=2*1024*1024
+_FETCH_LOCK=threading.Lock()
 
 
 def validate_activity(data):
@@ -42,6 +44,9 @@ def _configured_proxy_url(config_dir=None):
 
 def _fetch_activity_bytes(proxy_url: str) -> bytes:
     if proxy_url.lower().startswith(('socks5://', 'socks5h://')):
+        for val in (ACTIVITY_API, proxy_url):
+            if any(ch in val for ch in ('\r', '\n', '\x00')):
+                raise ValueError('代理或接口地址包含非法控制字符')
         esc_url = ACTIVITY_API.replace('\\', '\\\\').replace('"', '\\"')
         esc_proxy = proxy_url.replace('\\', '\\\\').replace('"', '\\"')
         cfg = (
@@ -70,24 +75,36 @@ def _fetch_activity_bytes(proxy_url: str) -> bytes:
         return response.read(MAX_BYTES + 1)
 
 
-def get_activity(path=None, *, now=None, config_dir=None):
-    """Return (catalog, warning); a failed refresh never overwrites good data."""
-    path=Path(path) if path is not None else DEFAULT_CACHE
-    now=time.time() if now is None else now
+def _read_fresh_cache(path, now):
     cached={}
     try:
         cached=validate_activity(json.loads(path.read_text(encoding='utf-8-sig')))
         if 0<=now-path.stat().st_mtime<MAX_AGE:
-            return cached,''
+            return cached,True
     except (OSError,ValueError,TypeError):
         cached={}
-    try:
-        raw=_fetch_activity_bytes(_configured_proxy_url(config_dir))
-        if len(raw)>MAX_BYTES:
-            raise ValueError('活动目录超过大小限制')
-        data=validate_activity(json.loads(raw))
-        publish_activity(data,path)
-        return data,''
-    except Exception:
-        # Proxy/network exception text can contain credentials; expose no raw text.
-        return cached,'活动目录刷新失败，保留已验证缓存' if cached else '活动目录不可用，等待重新获取'
+    return cached,False
+
+
+def get_activity(path=None, *, now=None, config_dir=None):
+    """Return (catalog, warning); a failed refresh never overwrites good data."""
+    path=Path(path) if path is not None else DEFAULT_CACHE
+    check_now=time.time() if now is None else now
+    cached,fresh=_read_fresh_cache(path,check_now)
+    if fresh:
+        return cached,''
+    with _FETCH_LOCK:
+        recheck_now=time.time() if now is None else now
+        cached,fresh=_read_fresh_cache(path,recheck_now)
+        if fresh:
+            return cached,''
+        try:
+            raw=_fetch_activity_bytes(_configured_proxy_url(config_dir))
+            if len(raw)>MAX_BYTES:
+                raise ValueError('活动目录超过大小限制')
+            data=validate_activity(json.loads(raw))
+            publish_activity(data,path)
+            return data,''
+        except Exception:
+            # Proxy/network exception text can contain credentials; expose no raw text.
+            return cached,'活动目录刷新失败，保留已验证缓存' if cached else '活动目录不可用，等待重新获取'

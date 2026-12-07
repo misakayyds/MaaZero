@@ -19,6 +19,17 @@ SNAPSHOT_SCHEMA_VERSION = 1
 STALE_AFTER_SECONDS = 8 * 24 * 60 * 60
 CALLBACK_MARKER = "OperBox: "
 CORE_CALLBACK_MARKER = "Assistant::append_callback | SubTaskExtraInfo "
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+OPERBOX_STATUS_EVENT_RE = re.compile(
+    r"(?:"
+    r"(?<!\w)OperBox[ \t]+(?P<cb>Start|Completed|Error|Stopped)\b"
+    r"|"
+    r"\[(?:干员扫描|OperBox)\][^\r\n]*?\b(?P<summary>Completed|Error|Stopped|Unfinished)\b"
+    r")"
+)
+CORE_OPERBOX_TASKCHAIN_RE = re.compile(
+    r"TaskChain(?P<state>Start|Completed|Error|Stopped)\b[^\r\n]*\"taskchain\"\s*:\s*\"OperBox\""
+)
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 WEEKDAY_CRON = {day: (index + 1) % 7 for index, day in enumerate(WEEKDAYS)}
 MANAGED_BEGIN = b"# BEGIN MAA_WEBUI_OPERATOR_SCAN"
@@ -151,11 +162,70 @@ def _extract_callbacks_with_marker(
     return callbacks
 
 
+def _strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text)
+
+
+def detect_operbox_task_status(log_text: str) -> str | None:
+    if not isinstance(log_text, str) or not log_text:
+        return None
+    cleaned = _strip_ansi(log_text)
+    state: str | None = None
+    for match in OPERBOX_STATUS_EVENT_RE.finditer(cleaned):
+        cb_state = match.group("cb")
+        if cb_state:
+            lowered = cb_state.lower()
+            if lowered == "stopped" and state == "completed":
+                # MaaCore Assistant.cpp may emit a trailing TaskChainStopped during
+                # post-task task_delay after TaskChainCompleted; ignore that quirk.
+                continue
+            state = "started" if lowered == "start" else lowered
+            continue
+        summary_state = match.group("summary")
+        if summary_state:
+            state = summary_state.lower()
+    return state
+
+
+def detect_core_operbox_task_status(core_log: str) -> str | None:
+    if not isinstance(core_log, str) or not core_log:
+        return None
+    cleaned = _strip_ansi(core_log)
+    state: str | None = None
+    for match in CORE_OPERBOX_TASKCHAIN_RE.finditer(cleaned):
+        lowered = match.group("state").lower()
+        if lowered == "stopped" and state == "completed":
+            continue
+        state = "started" if lowered == "start" else lowered
+    return state
+
+
+def output_reports_operbox_failure(
+    runner_log: str, core_log: str = ""
+) -> str | None:
+    runner_state = detect_operbox_task_status(runner_log)
+    if runner_state in {"error", "stopped", "unfinished"}:
+        return runner_state
+    core_state = detect_core_operbox_task_status(core_log)
+    if runner_state != "completed" and core_state in {"error", "stopped"}:
+        return core_state
+    return None
+
+
 def extract_callbacks(log_text: str) -> list[dict[str, object]]:
     return _extract_callbacks_with_marker(log_text, CALLBACK_MARKER)
 
 
 def extract_final_callback(log_text: str) -> dict[str, object]:
+    if not isinstance(log_text, str):
+        _error("invalid_log", "$", "扫描日志必须是文本")
+    failure = output_reports_operbox_failure(log_text)
+    if failure:
+        _error(
+            "operbox_task_failed",
+            "$",
+            f"OperBox 任务失败（{failure}），未保存本次结果",
+        )
     callbacks = extract_callbacks(log_text)
     for callback in reversed(callbacks):
         if callback.get("details", {}).get("done") is True:
@@ -169,6 +239,15 @@ def extract_final_callback(log_text: str) -> dict[str, object]:
 def extract_final_callback_from_sources(
     runner_log: str, core_log: str
 ) -> tuple[dict[str, object], str]:
+    if not isinstance(runner_log, str) or not isinstance(core_log, str):
+        _error("invalid_log", "$", "扫描日志必须是文本")
+    failure = output_reports_operbox_failure(runner_log, core_log)
+    if failure:
+        _error(
+            "operbox_task_failed",
+            "$",
+            f"OperBox 任务失败（{failure}），未保存本次结果",
+        )
     runner_failure: OperatorBoxError
     try:
         return extract_final_callback(runner_log), "maa_cli"
@@ -259,6 +338,36 @@ def save_successful_scan(
         core_version=core_version,
         resource_version=resource_version,
     )
+    failure = output_reports_operbox_failure(source_log)
+    if failure:
+        message = f"OperBox 任务失败（{failure}），拒绝覆盖干员快照"
+        save_failed_attempt(
+            state_path,
+            code="operbox_task_failed",
+            message=message,
+            attempted_at=snapshot["scanned_at"],
+            source_log=source_log,
+        )
+        _error("operbox_task_failed", "$", message)
+    existing = _load_valid_snapshot(snapshot_path)
+    if (
+        existing is not None
+        and type(existing.get("owned_count")) is int
+        and existing["owned_count"] > 0
+        and snapshot["owned_count"] == 0
+    ):
+        message = (
+            "拒绝用空干员结果（owned_count=0）覆盖既有有效快照"
+            f"（existing owned_count={existing['owned_count']}）"
+        )
+        save_failed_attempt(
+            state_path,
+            code="empty_owned_snapshot_rejected",
+            message=message,
+            attempted_at=snapshot["scanned_at"],
+            source_log=source_log,
+        )
+        _error("empty_owned_snapshot_rejected", "$.details.own_opers", message)
     _atomic_write_json(snapshot_path, snapshot)
     _atomic_write_json(
         state_path,
@@ -311,53 +420,58 @@ def _read_json_object(path: Path) -> dict[str, object] | None:
     return value if isinstance(value, dict) else None
 
 
+def _load_valid_snapshot(snapshot_path: Path) -> dict[str, object] | None:
+    snapshot = _read_json_object(snapshot_path)
+    if not isinstance(snapshot, dict):
+        return None
+    try:
+        if snapshot.get("schema_version") != SNAPSHOT_SCHEMA_VERSION:
+            raise ValueError("schema")
+        all_opers = snapshot.get("all_opers")
+        own_opers = snapshot.get("own_opers")
+        if not isinstance(all_opers, list) or not isinstance(own_opers, list):
+            raise ValueError("lists")
+        for index, item in enumerate(all_opers):
+            _validate_operator(item, f"$.all_opers[{index}]", detailed=False)
+        for index, item in enumerate(own_opers):
+            _validate_operator(item, f"$.own_opers[{index}]", detailed=True)
+        if snapshot.get("all_count") != len(all_opers) or snapshot.get(
+            "owned_count"
+        ) != len(own_opers):
+            raise ValueError("counts")
+        expected_sha = snapshot.get("sha256")
+        unsigned = {key: value for key, value in snapshot.items() if key != "sha256"}
+        canonical = json.dumps(
+            unsigned,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        if (
+            not isinstance(expected_sha, str)
+            or hashlib.sha256(canonical).hexdigest() != expected_sha
+        ):
+            raise ValueError("sha256")
+        _parse_time(snapshot.get("scanned_at"), "$.scanned_at")
+        return snapshot
+    except (OperatorBoxError, ValueError):
+        return None
+
+
 def load_scan_status(
     snapshot_path: Path,
     state_path: Path,
     *,
     now: datetime | None = None,
 ) -> dict[str, object]:
-    snapshot = _read_json_object(snapshot_path)
+    snapshot = _load_valid_snapshot(snapshot_path)
     state = _read_json_object(state_path) or {}
     last_attempt = state.get("last_attempt")
     if not isinstance(last_attempt, dict):
         last_attempt = None
-    valid_snapshot = False
-    if isinstance(snapshot, dict):
-        try:
-            if snapshot.get("schema_version") != SNAPSHOT_SCHEMA_VERSION:
-                raise ValueError("schema")
-            all_opers = snapshot.get("all_opers")
-            own_opers = snapshot.get("own_opers")
-            if not isinstance(all_opers, list) or not isinstance(own_opers, list):
-                raise ValueError("lists")
-            for index, item in enumerate(all_opers):
-                _validate_operator(item, f"$.all_opers[{index}]", detailed=False)
-            for index, item in enumerate(own_opers):
-                _validate_operator(item, f"$.own_opers[{index}]", detailed=True)
-            if snapshot.get("all_count") != len(all_opers) or snapshot.get(
-                "owned_count"
-            ) != len(own_opers):
-                raise ValueError("counts")
-            expected_sha = snapshot.get("sha256")
-            unsigned = {key: value for key, value in snapshot.items() if key != "sha256"}
-            canonical = json.dumps(
-                unsigned,
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
-            if (
-                not isinstance(expected_sha, str)
-                or hashlib.sha256(canonical).hexdigest() != expected_sha
-            ):
-                raise ValueError("sha256")
-            _parse_time(snapshot.get("scanned_at"), "$.scanned_at")
-            valid_snapshot = True
-        except (OperatorBoxError, ValueError):
-            valid_snapshot = False
+    valid_snapshot = snapshot is not None
     age_seconds = None
-    if valid_snapshot:
+    if valid_snapshot and snapshot is not None:
         try:
             age_seconds = max(
                 0,

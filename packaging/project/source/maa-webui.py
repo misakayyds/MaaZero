@@ -8,19 +8,30 @@ MAA WebUI v2 - 复刻桌面 GUI 体验
 """
 
 import http.server
+import inspect
 import json
 import os
 import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
+
+try:
+    import tomllib
+except ImportError:  # pragma: no cover - Python < 3.11 fallback
+    try:
+        import tomli as tomllib
+    except ImportError:
+        tomllib = None
 
 from maa_infrast_plan import (
     PlanImportError,
@@ -90,7 +101,12 @@ MAA_BIN = os.environ.get("MAA_BIN", shutil.which("maa") or os.path.expanduser("~
 LOG_DIR = os.environ.get("MAA_LOG_DIR", "/var/log/maa")
 DATA_DIR = os.environ.get("MAA_DATA_DIR", os.path.expanduser("~/.local/share/maa"))
 STATE_DIR = os.environ.get("MAA_STATE_DIR", os.path.expanduser("~/.local/state/maa"))
-CACHE_DIR = os.environ.get("MAA_CACHE_DIR", os.environ.get("XDG_CACHE_HOME") or "/var/cache/maa")
+_xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+CACHE_DIR = (
+    os.environ.get("MAA_CACHE_DIR", "").strip()
+    or (os.path.join(_xdg_cache, "maa") if _xdg_cache else "")
+    or "/root/.cache/maa"
+)
 ADB_ADDR = os.environ.get("MAA_ADB_ADDR", "127.0.0.1:5555")
 STARTUP_HEALTH_STATE_FILE = os.path.join(LOG_DIR, "startup-health.env")
 
@@ -134,12 +150,32 @@ SUPPLY_PREFIX_META = {
 
 STAGE_API = "https://api.maa.plus/MaaAssistantArknights/api/gui/StageActivityV2.json"
 RESOURCE_STAGE_GROUP_LIMIT = 4
+MAX_JSON_BODY_BYTES = 1_048_576
 MAX_IMPORT_BODY_BYTES = 4_194_304
 MAX_SCHEDULE_BODY_BYTES = 1_048_576
 MAX_CULTIVATION_BODY_BYTES = 262_144
+MAX_CRONTAB_BYTES = 65_536
+KILL_SUBPROCESS_TIMEOUT = 15
+ALLOWED_BUILTIN_RUN_TASKS = frozenset(
+    {"daily", *(f"daily-{day}" for day in WEEKDAYS)}
+)
+RUN_TASK_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+_INVALID_HEADER = object()
+
+
+class BodyReadError(ValueError):
+    """Malformed or oversized request body for general JSON POST routes."""
+
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+        self.message = message
 CULTIVATION_CATALOG_FILE = os.path.join(SCRIPT_DIR, "maa-cultivation-data.json")
 CULTIVATION_RUNNER = os.path.join(SCRIPT_DIR, "maa-cultivation-run.py")
-CULTIVATION_AVATAR_DIR = os.environ.get("MAA_AVATAR_DIR", os.path.join(CACHE_DIR, "avatars"))
+CULTIVATION_AVATAR_DIR = (
+    os.environ.get("MAA_AVATAR_DIR", "").strip()
+    or os.path.join(CACHE_DIR, "avatars")
+)
 CULTIVATION_AVATAR_ID_RE = re.compile(r"^char_[0-9a-zA-Z_]{1,48}$")
 OPERATOR_SCAN_TASK = "operator-scan"
 OPERATOR_SCAN_TASK_TEXT = """[[tasks]]
@@ -188,16 +224,19 @@ def get_env():
     return env
 
 
-def popen_bg(cmd, env=None):
-    kwargs = {
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.STDOUT,
-        "text": True,
-        "env": env if env is not None else get_env(),
-    }
-    if hasattr(os, "setsid"):
-        kwargs["start_new_session"] = True
-    return subprocess.Popen(cmd, **kwargs)
+def _read_webui_asset(filename):
+    candidate = Path(SCRIPT_DIR) / filename
+    if candidate.is_file() and not candidate.is_symlink():
+        return candidate.read_text(encoding="utf-8")
+    return (Path(__file__).resolve().parent / filename).read_text(encoding="utf-8")
+
+
+def _resolve_webui_font(filename):
+    for base in (Path(SCRIPT_DIR), Path(__file__).resolve().parent):
+        candidate = base / "fonts" / filename
+        if candidate.is_file() and not candidate.is_symlink():
+            return candidate
+    return None
 
 
 def _is_zombie_pid(pid, proc_root="/proc"):
@@ -238,8 +277,9 @@ def _session_member_pids(leader_pid, proc_root="/proc"):
 
 
 def kill_bg_session(leader_pid, proc_root="/proc"):
-    if not leader_pid:
+    if not isinstance(leader_pid, int) or isinstance(leader_pid, bool) or leader_pid <= 0:
         return
+    sigkill = getattr(signal, "SIGKILL", 9)
     try:
         if hasattr(os, "killpg"):
             try:
@@ -264,12 +304,12 @@ def kill_bg_session(leader_pid, proc_root="/proc"):
                     break
             else:
                 try:
-                    os.killpg(leader_pid, signal.SIGKILL)
+                    os.killpg(leader_pid, sigkill)
                 except OSError:
                     pass
                 for member in _session_member_pids(leader_pid, proc_root=proc_root):
                     try:
-                        os.kill(member, signal.SIGKILL)
+                        os.kill(member, sigkill)
                     except OSError:
                         pass
         else:
@@ -324,11 +364,42 @@ def read_file(p):
     except: return ""
 
 def write_file(p, c):
+    tmp_path = None
+    fd = None
     try:
-        Path(p).parent.mkdir(parents=True, exist_ok=True)
-        Path(p).write_text(c, "utf-8")
+        target = Path(p)
+        parent = target.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        existing_mode = None
+        try:
+            existing_mode = stat.S_IMODE(os.stat(target).st_mode)
+        except FileNotFoundError:
+            existing_mode = None
+        fd, tmp_path = tempfile.mkstemp(prefix=".tmp-", dir=str(parent))
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fd = None
+            fh.write(c)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if existing_mode is not None:
+            try:
+                os.chmod(tmp_path, existing_mode)
+            except OSError:
+                pass
+        os.replace(tmp_path, target)
+        tmp_path = None
         return True
-    except:
+    except Exception:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
         return False
 
 def get_weekly_plan_payload(config_dir=CONFIG_DIR):
@@ -363,9 +434,8 @@ INFRAST_REQUIREMENTS_PATH = (
 
 
 def resolve_infrast_requirements_path():
-    state_override = Path(STATE_DIR) / "infrast-operator-requirements.json"
-    if state_override.is_file():
-        return state_override
+    # Return the seed path so load_requirement_index() executes its built-in
+    # MAA_CACHE_DIR -> MAA_STATE_DIR -> seed overlay with anti-shrink validation.
     return INFRAST_REQUIREMENTS_PATH
 
 
@@ -997,24 +1067,55 @@ def get_adb_status():
             return True
         r2 = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=10, env=get_env())
         return "device" in r2.stdout
-    except: return False
+    except Exception:
+        return False
+
+def _tail_lines(path, n, max_bytes=524288):
+    if n <= 0 or max_bytes <= 0:
+        return []
+    with open(path, "rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        size = fh.tell()
+        if size <= 0:
+            return []
+        offset = max(0, size - max_bytes)
+        fh.seek(offset, os.SEEK_SET)
+        chunk = fh.read(size - offset)
+    if offset > 0:
+        nl = chunk.find(b"\n")
+        if nl == -1:
+            chunk = b""
+        else:
+            chunk = chunk[nl + 1:]
+    lines = chunk.decode("utf-8", errors="replace").splitlines()
+    return lines[-n:]
+
 
 def get_logs(n=50):
     try:
         logs = sorted(Path(LOG_DIR).glob("maa-*.log"), key=os.path.getmtime, reverse=True)
-        if not logs: return "", ""
+        if not logs:
+            return "", ""
         latest = logs[0]
-        lines = latest.read_text("utf-8", errors="replace").splitlines()
-        return latest.name, "\n".join(lines[-n:])
-    except: return "", ""
+        return latest.name, "\n".join(_tail_lines(latest, n))
+    except Exception:
+        return "", ""
+
 
 def get_maacore_log(n=40):
     try:
-        f = os.environ.get("MAA_ASST_LOG") or os.path.join(STATE_DIR, "debug", "asst.log")
-        if os.path.exists(f):
-            lines = Path(f).read_text("utf-8", errors="replace").splitlines()
-            return "\n".join(lines[-n:])
-    except: pass
+        candidates = []
+        if os.environ.get("MAA_ASST_LOG"):
+            candidates.append(os.environ["MAA_ASST_LOG"])
+        else:
+            candidates.append(os.path.join(STATE_DIR, "debug", "asst.log"))
+            if not os.environ.get("MAA_STATE_DIR"):
+                candidates.append(os.path.expanduser("~/.local/state/maa/debug/asst.log"))
+        for f in candidates:
+            if f and os.path.exists(f):
+                return "\n".join(_tail_lines(f, n))
+    except Exception:
+        pass
     return ""
 
 def read_startup_health_state():
@@ -1053,6 +1154,30 @@ def get_crontab():
         r = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=5, env=get_env())
         return r.stdout.strip() if r.returncode == 0 else ""
     except: return ""
+
+def _raw_crontab_editing_allowed():
+    flag = os.environ.get("MAA_WEBUI_ALLOW_RAW_CRONTAB", "1")
+    return str(flag).strip().lower() not in ("0", "false", "off")
+
+
+def _validate_run_task_name(task, config_dir=None):
+    if not isinstance(task, str) or not task:
+        return False
+    if task in ALLOWED_BUILTIN_RUN_TASKS:
+        return True
+    if not RUN_TASK_NAME_RE.fullmatch(task):
+        return False
+    base_dir = CONFIG_DIR if config_dir is None else config_dir
+    if not base_dir:
+        return False
+    try:
+        tasks_dir = Path(base_dir) / "tasks"
+        candidate = tasks_dir / f"{task}.toml"
+        if candidate.is_symlink() or not candidate.is_file():
+            return False
+        return candidate.resolve().parent == tasks_dir.resolve()
+    except OSError:
+        return False
 
 
 _host_diag_lock = threading.Lock()
@@ -1258,79 +1383,149 @@ def read_failure_screenshot_bytes(token):
         raise ValueError("not a PNG image")
     return raw
 
+
+def _bg_popen_kwargs(env):
+    kwargs = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "text": True,
+        "env": env,
+        "close_fds": True,
+    }
+    if os.name == "posix" or hasattr(os, "setsid"):
+        kwargs["start_new_session"] = True
+    return kwargs
+
+
+def popen_bg(cmd, env=None):
+    return subprocess.Popen(cmd, **_bg_popen_kwargs(env if env is not None else get_env()))
+
+
+def _stop_running_task_processes(pid):
+    if pid:
+        kill_bg_session(pid)
+    _, active_pkg, _ = resolve_active_client(CONFIG_DIR)
+    try:
+        subprocess.run(
+            ["adb", "-s", ADB_ADDR, "shell", "am", "force-stop", active_pkg],
+            env=get_env(),
+            timeout=KILL_SUBPROCESS_TIMEOUT,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
 def run_task_bg(task_name, weekday=None, infrast_now=False):
     global running_task
+    if not _validate_run_task_name(task_name):
+        return False
     if weekday is not None and weekday not in WEEKDAYS:
         return False
-    if infrast_now and (task_name != "daily" or weekday is not None):
+    if not isinstance(infrast_now, bool) or (
+        infrast_now and (task_name != "daily" or weekday is not None)
+    ):
         return False
     with run_lock:
-        if running_task["active"]: return False
+        if running_task["active"]:
+            return False
+        running_task = {
+            "active": True,
+            "task": task_name,
+            "weekday": weekday or "",
+            "start_time": datetime.now().strftime("%H:%M:%S"),
+            "pid": None,
+            "output": "",
+        }
+
     def worker():
         global running_task
-        with run_lock:
-            running_task = {"active": True, "task": task_name,
-                            "weekday": weekday or "",
-                            "start_time": datetime.now().strftime("%H:%M:%S"),
-                            "pid": None, "output": ""}
         try:
             cmd = ["/bin/bash", f"{SCRIPT_DIR}/maa-run.sh", task_name, "--debug"]
             if weekday is not None:
                 cmd.extend(["--weekday", weekday])
             if infrast_now:
                 cmd.append("--infrast-now")
-            proc = popen_bg(cmd)
-            with run_lock: running_task["pid"] = proc.pid
-            buf = []
-            for line in proc.stdout:
-                buf.append(line.rstrip())
-                if len(buf) > 300: buf = buf[-300:]
-                with run_lock: running_task["output"] = "\n".join(buf)
-            proc.wait()
+            proc = subprocess.Popen(cmd, **_bg_popen_kwargs(get_env()))
             with run_lock:
-                running_task["output"] += f"\n\n--- 结束 (exit={proc.returncode}) ---"
-                running_task["pid"] = None
+                running_task["pid"] = proc.pid
+            buf = []
+            try:
+                for line in proc.stdout:
+                    buf.append(line.rstrip())
+                    if len(buf) > 300:
+                        buf = buf[-300:]
+                    with run_lock:
+                        running_task["output"] = "\n".join(buf)
+            finally:
+                close_stdout = getattr(proc.stdout, "close", None)
+                if callable(close_stdout):
+                    close_stdout()
+            return_code = proc.wait()
+            with run_lock:
+                running_task["output"] += f"\n\n--- 结束 (exit={return_code}) ---"
                 running_task["active"] = False
+                running_task["pid"] = None
         except Exception as e:
             with run_lock:
                 running_task["output"] += f"\n--- 异常: {e} ---"
-                running_task["pid"] = None
                 running_task["active"] = False
-    threading.Thread(target=worker, daemon=True).start()
+                running_task["pid"] = None
+
+    try:
+        threading.Thread(target=worker, daemon=True).start()
+    except Exception as e:
+        with run_lock:
+            running_task["output"] += f"\n--- 线程启动失败: {e} ---"
+            running_task["active"] = False
+            running_task["pid"] = None
+        return False
     return True
 
 
-def run_operator_scan_bg(config_dir=CONFIG_DIR):
+def run_operator_scan_bg(config_dir=None):
     global running_task
+    target_config_dir = CONFIG_DIR if config_dir is None else config_dir
     with run_lock:
         if running_task["active"]:
             return False
-    _ensure_operator_scan_task(config_dir)
+        running_task = {
+            "active": True,
+            "task": "干员扫描",
+            "weekday": "",
+            "start_time": datetime.now().strftime("%H:%M:%S"),
+            "pid": None,
+            "output": "开始受控干员扫描...\n",
+        }
 
     def worker():
         global running_task
-        with run_lock:
-            running_task = {
-                "active": True,
-                "task": "干员扫描",
-                "weekday": "",
-                "start_time": datetime.now().strftime("%H:%M:%S"),
-                "pid": None,
-                "output": "开始受控干员扫描...\n",
-            }
         return_code = None
         try:
-            proc = popen_bg(["python3", f"{SCRIPT_DIR}/maa-operator-scan.py"])
+            _ensure_operator_scan_task(target_config_dir)
+            proc = subprocess.Popen(
+                [
+                    "python3",
+                    f"{SCRIPT_DIR}/maa-operator-scan.py",
+                ],
+                **_bg_popen_kwargs(get_env()),
+            )
             with run_lock:
                 running_task["pid"] = proc.pid
             recent = []
-            for line in proc.stdout:
-                clean = line.rstrip()
-                recent.append(clean)
-                if len(recent) > 300:
-                    recent = recent[-300:]
-                with run_lock:
-                    running_task["output"] = "\n".join(recent)
+            try:
+                for line in proc.stdout:
+                    clean = line.rstrip()
+                    recent.append(clean)
+                    if len(recent) > 300:
+                        recent = recent[-300:]
+                    with run_lock:
+                        running_task["output"] = "\n".join(recent)
+            finally:
+                close_stdout = getattr(proc.stdout, "close", None)
+                if callable(close_stdout):
+                    close_stdout()
             return_code = proc.wait()
             if return_code != 0:
                 raise OperatorBoxError(
@@ -1350,10 +1545,17 @@ def run_operator_scan_bg(config_dir=CONFIG_DIR):
             running_task["output"] += suffix
             if return_code is not None:
                 running_task["output"] += f"\n--- 结束 (exit={return_code}) ---"
-            running_task["pid"] = None
             running_task["active"] = False
+            running_task["pid"] = None
 
-    threading.Thread(target=worker, daemon=True).start()
+    try:
+        threading.Thread(target=worker, daemon=True).start()
+    except Exception as error:
+        with run_lock:
+            running_task["output"] += f"\n\n--- 干员扫描线程启动失败：{error} ---"
+            running_task["active"] = False
+            running_task["pid"] = None
+        return False
     return True
 
 
@@ -1444,6 +1646,24 @@ def cultivation_error_payload(error, status):
     return {"ok": False, "error": {"code": code, "message": message}}
 
 
+def cultivation_catalog_version(catalog):
+    try:
+        import maa_cultivation as cult_mod
+        version_fn = getattr(cult_mod, "catalog_version", None)
+        if callable(version_fn):
+            return version_fn(catalog)
+    except Exception:
+        pass
+    if not isinstance(catalog, dict):
+        return "::0"
+    source = catalog.get("source")
+    commit = str(source.get("commit") or "") if isinstance(source, dict) else ""
+    generated_at = str(catalog.get("generated_at") or "")
+    operators = catalog.get("operators")
+    op_count = len(operators) if isinstance(operators, dict) else 0
+    return f"{commit}:{generated_at}:{op_count}"
+
+
 def cultivation_dispatch(action, body=None):
     """Call the cultivation service and translate its result to (status, json).
 
@@ -1519,6 +1739,17 @@ def cultivation_dispatch(action, body=None):
                     },
                 }
             result = set_mastery_plan_state(CONFIG_DIR, CULTIVATION_CATALOG_FILE, body)
+        elif action == "mastery-schedule":
+            update_mastery_schedule = getattr(service, "update_mastery_schedule", None)
+            if not callable(update_mastery_schedule):
+                return 503, {
+                    "ok": False,
+                    "error": {
+                        "code": "service_unavailable",
+                        "message": "快速专精调度接口尚未部署",
+                    },
+                }
+            result = update_mastery_schedule(CONFIG_DIR, CULTIVATION_CATALOG_FILE, body)
         else:
             raise ValueError("unsupported cultivation action")
     except ValueError as error:
@@ -1565,7 +1796,53 @@ def medicine_error_payload(error, status):
     return {"ok": False, "error": {"code": code, "message": str(error)}}
 
 
-def medicine_dispatch(action, body=None):
+def prefetch_medicine_activity():
+    """Pre-fetch official activity catalog outside schedule_write_lock."""
+    try:
+        service = medicine_service()
+    except Exception:
+        return None
+    getter = getattr(service, "get_activity", None)
+    if not callable(getter):
+        return None
+    try:
+        activity_file = getattr(service, "ACTIVITY_FILE", None)
+        kwargs = {}
+        try:
+            sig = inspect.signature(getter)
+            if "config_dir" in sig.parameters or any(
+                param.kind == inspect.Parameter.VAR_KEYWORD
+                for param in sig.parameters.values()
+            ):
+                kwargs["config_dir"] = CONFIG_DIR
+        except (TypeError, ValueError):
+            pass
+        raw = (
+            getter(activity_file, **kwargs)
+            if activity_file is not None
+            else getter(**kwargs)
+        )
+        data = raw[0] if isinstance(raw, tuple) and raw else raw
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _call_with_optional_activity(fn, *args, activity_data=None):
+    if activity_data is not None:
+        try:
+            sig = inspect.signature(fn)
+            if "activity_data" in sig.parameters or any(
+                param.kind == inspect.Parameter.VAR_KEYWORD
+                for param in sig.parameters.values()
+            ):
+                return fn(*args, activity_data=activity_data)
+        except (TypeError, ValueError):
+            pass
+    return fn(*args)
+
+
+def medicine_dispatch(action, body=None, *, activity_data=None):
     """Call the existing read-only/settings medicine service."""
     try:
         service = medicine_service()
@@ -1579,9 +1856,13 @@ def medicine_dispatch(action, body=None):
         }
     try:
         if action == "payload":
-            result = service.get_payload(CONFIG_DIR)
+            result = _call_with_optional_activity(
+                service.get_payload, CONFIG_DIR, activity_data=activity_data
+            )
         elif action == "settings":
-            result = service.update_settings(CONFIG_DIR, body)
+            result = _call_with_optional_activity(
+                service.update_settings, CONFIG_DIR, body, activity_data=activity_data
+            )
         else:
             raise ValueError("unsupported medicine action")
     except ValueError as error:
@@ -1596,6 +1877,104 @@ def medicine_dispatch(action, body=None):
     if action == "settings":
         result = {"ok": True, **result}
     return 200, result
+
+
+# ═══════════════════════════════════════
+# Activity agent (service module owned by maa_activity_agent.py)
+# ═══════════════════════════════════════
+_ACTIVITY_AGENT_SERVICE = None
+_ACTIVITY_AGENT_SERVICE_ERROR = None
+
+
+def activity_agent_service():
+    global _ACTIVITY_AGENT_SERVICE, _ACTIVITY_AGENT_SERVICE_ERROR
+    if _ACTIVITY_AGENT_SERVICE is not None:
+        return _ACTIVITY_AGENT_SERVICE
+    if _ACTIVITY_AGENT_SERVICE_ERROR is not None:
+        raise _ACTIVITY_AGENT_SERVICE_ERROR
+    try:
+        import maa_activity_agent as service
+    except Exception as error:
+        _ACTIVITY_AGENT_SERVICE_ERROR = error
+        raise
+    _ACTIVITY_AGENT_SERVICE = service
+    return service
+
+
+def activity_agent_dispatch(action, body=None):
+    try:
+        service = activity_agent_service()
+    except Exception:
+        return 503, {
+            "ok": False,
+            "error": {
+                "code": "service_unavailable",
+                "message": "活动自动代理模块尚未部署",
+            },
+        }
+    try:
+        if action == "payload":
+            result = service.get_payload(
+                CONFIG_DIR,
+                CULTIVATION_CATALOG_FILE,
+                resource_dir=RESOURCE_DIR,
+            )
+        elif action == "settings":
+            result = service.update_settings(
+                CONFIG_DIR,
+                body,
+                catalog_path=CULTIVATION_CATALOG_FILE,
+                resource_dir=RESOURCE_DIR,
+            )
+        else:
+            raise ValueError("unsupported activity-agent action")
+    except ValueError as error:
+        status = cultivation_error_status(error)
+        return status, cultivation_error_payload(error, status)
+    except Exception:
+        return 500, {
+            "ok": False,
+            "error": {"code": "server_error", "message": "活动代理服务暂时不可用"},
+        }
+    if not isinstance(result, dict):
+        result = {"ok": True, "result": result}
+    return 200, {"ok": True, **result}
+
+
+def activity_agent_run_gate():
+    try:
+        service = activity_agent_service()
+    except Exception:
+        return 503, {
+            "ok": False,
+            "error": {
+                "code": "service_unavailable",
+                "message": "活动自动代理模块尚未部署",
+            },
+        }
+    try:
+        payload = service.get_payload(
+            CONFIG_DIR,
+            CULTIVATION_CATALOG_FILE,
+            resource_dir=RESOURCE_DIR,
+        )
+    except ValueError as error:
+        status = cultivation_error_status(error)
+        return status, cultivation_error_payload(error, status)
+    except Exception:
+        return 500, {
+            "ok": False,
+            "error": {"code": "server_error", "message": "活动代理服务暂时不可用"},
+        }
+    if not (payload or {}).get("active_event"):
+        return 409, {
+            "ok": False,
+            "error": {
+                "code": "no_active_event",
+                "message": "当前没有开放中的 SideStory 活动",
+            },
+        }
+    return None
 
 
 def cultivation_run_gate():
@@ -1672,6 +2051,43 @@ def cultivation_mastery_run_gate():
                 "message": "没有待执行的技能专精计划：请先添加或启用至少一个未完成的专精计划",
             },
         }
+    elites = {}
+    elites_fn = getattr(service, "owned_operator_elites", None)
+    if callable(elites_fn):
+        try:
+            elites = elites_fn(payload) or {}
+        except Exception:
+            elites = {}
+    if not elites and isinstance(payload, dict):
+        op_status = (payload.get("snapshot_status") or {}).get("operators") or {}
+        if op_status.get("available") is True and op_status.get("stale") is not True:
+            for op in (payload.get("operator_snapshot") or {}).get("own_opers") or []:
+                if isinstance(op, dict) and op.get("id") and type(op.get("elite")) is int:
+                    elites[str(op["id"])] = op["elite"]
+    if elites:
+        eligible_plans = [
+            p for p in active_plans
+            if not (
+                str(p.get("operator_id") or "") in elites
+                and elites[str(p.get("operator_id") or "")] < 2
+            )
+        ]
+        if not eligible_plans:
+            waiting_desc = "、".join(
+                f"{p.get('operator_name') or p.get('operator_id')}(精英{elites[str(p.get('operator_id') or '')]})"
+                for p in active_plans
+                if str(p.get("operator_id") or "") in elites
+            )
+            return 409, {
+                "ok": False,
+                "error": {
+                    "code": "disabled",
+                    "message": (
+                        f"待执行的专精干员在最近干员扫描中尚未达到精英 2（{waiting_desc}），"
+                        "将待精 2 完成后自动衔接（若已在游戏内手动精二，请先点击「库存识别」刷新练度）"
+                    ),
+                },
+            }
     return None
 
 
@@ -1728,13 +2144,15 @@ def cultivation_elite_run_gate():
 def run_cultivation_bg(mode):
     """Start the cultivation runner through the shared WebUI task lock."""
     global running_task
-    if mode not in ("scan", "run", "mastery", "elite"):
+    if mode not in ("scan", "run", "mastery", "elite", "activity-run", "activity-run-medicine"):
         return False
     label_map = {
         "scan": "库存识别",
         "mastery": "技能专精",
         "elite": "干员精英化",
         "run": "培养刷取",
+        "activity-run": "活动开荒与刷取",
+        "activity-run-medicine": "活动吃药速通",
     }
     label = label_map[mode]
     # Claim the slot inside the same lock that guards the check so two
@@ -1754,32 +2172,40 @@ def run_cultivation_bg(mode):
     def worker():
         global running_task
         try:
-            proc = popen_bg(["python3", CULTIVATION_RUNNER, "--mode", mode])
+            proc = subprocess.Popen(
+                ["python3", CULTIVATION_RUNNER, "--mode", mode],
+                **_bg_popen_kwargs(get_env()),
+            )
             with run_lock:
                 running_task["pid"] = proc.pid
             recent = []
-            for line in proc.stdout:
-                recent.append(line.rstrip())
-                if len(recent) > 300:
-                    recent = recent[-300:]
-                with run_lock:
-                    running_task["output"] = "\n".join(recent)
+            try:
+                for line in proc.stdout:
+                    recent.append(line.rstrip())
+                    if len(recent) > 300:
+                        recent = recent[-300:]
+                    with run_lock:
+                        running_task["output"] = "\n".join(recent)
+            finally:
+                close_stdout = getattr(proc.stdout, "close", None)
+                if callable(close_stdout):
+                    close_stdout()
             return_code = proc.wait()
             suffix = f"\n\n--- {label}结束 (exit={return_code}) ---"
         except Exception as error:
             suffix = f"\n\n--- {label}未完成：{error} ---"
         with run_lock:
             running_task["output"] += suffix
-            running_task["pid"] = None
             running_task["active"] = False
+            running_task["pid"] = None
 
     try:
         threading.Thread(target=worker, daemon=True).start()
     except Exception as error:
         with run_lock:
             running_task["output"] += f"\n\n--- {label}线程启动失败：{error} ---"
-            running_task["pid"] = None
             running_task["active"] = False
+            running_task["pid"] = None
         return False
     return True
 
@@ -1787,65 +2213,116 @@ def run_cultivation_bg(mode):
 def startup_health_bg():
     global running_task
     with run_lock:
-        if running_task["active"]: return False
+        if running_task["active"]:
+            return False
+        running_task = {
+            "active": True,
+            "task": "启动健康检查",
+            "weekday": "",
+            "start_time": datetime.now().strftime("%H:%M:%S"),
+            "pid": None,
+            "output": "开始启动健康检查...\n",
+        }
+
     def worker():
         global running_task
-        with run_lock:
-            running_task = {"active": True, "task": "启动健康检查",
-                            "start_time": datetime.now().strftime("%H:%M:%S"),
-                            "pid": None, "output": "开始启动健康检查...\n"}
         try:
-            proc = popen_bg(["/bin/bash", f"{SCRIPT_DIR}/maa-run.sh", "--startup-health-check", "--debug"])
-            with run_lock: running_task["pid"] = proc.pid
-            buf = []
-            for line in proc.stdout:
-                buf.append(line.rstrip())
-                if len(buf) > 300: buf = buf[-300:]
-                with run_lock: running_task["output"] = "\n".join(buf)
-            proc.wait()
+            proc = subprocess.Popen(
+                ["/bin/bash", f"{SCRIPT_DIR}/maa-run.sh", "--startup-health-check", "--debug"],
+                **_bg_popen_kwargs(get_env()),
+            )
             with run_lock:
-                running_task["output"] += f"\n\n--- 结束 (exit={proc.returncode}) ---"
-                running_task["pid"] = None
+                running_task["pid"] = proc.pid
+            buf = []
+            try:
+                for line in proc.stdout:
+                    buf.append(line.rstrip())
+                    if len(buf) > 300:
+                        buf = buf[-300:]
+                    with run_lock:
+                        running_task["output"] = "\n".join(buf)
+            finally:
+                close_stdout = getattr(proc.stdout, "close", None)
+                if callable(close_stdout):
+                    close_stdout()
+            return_code = proc.wait()
+            with run_lock:
+                running_task["output"] += f"\n\n--- 结束 (exit={return_code}) ---"
                 running_task["active"] = False
+                running_task["pid"] = None
         except Exception as e:
             with run_lock:
                 running_task["output"] += f"\n异常: {e}"
-                running_task["pid"] = None
                 running_task["active"] = False
-    threading.Thread(target=worker, daemon=True).start()
+                running_task["pid"] = None
+
+    try:
+        threading.Thread(target=worker, daemon=True).start()
+    except Exception as e:
+        with run_lock:
+            running_task["output"] += f"\n线程启动失败: {e}"
+            running_task["active"] = False
+            running_task["pid"] = None
+        return False
     return True
+
 
 def update_maa_bg():
     global running_task
     with run_lock:
-        if running_task["active"]: return False
+        if running_task["active"]:
+            return False
+        running_task = {
+            "active": True,
+            "task": "更新MAA",
+            "weekday": "",
+            "start_time": datetime.now().strftime("%H:%M:%S"),
+            "pid": None,
+            "output": "开始更新...\n",
+        }
+
     def worker():
         global running_task
-        with run_lock:
-            running_task = {"active": True, "task": "更新MAA",
-                            "start_time": datetime.now().strftime("%H:%M:%S"),
-                            "pid": None, "output": "开始更新...\n"}
         try:
             env = get_env()
             env["MAA_SELF_UPDATE"] = "1"
-            proc = popen_bg(["/bin/bash", f"{SCRIPT_DIR}/maa-auto-update.sh"], env=env)
-            with run_lock: running_task["pid"] = proc.pid
-            buf = []
-            for line in proc.stdout:
-                buf.append(line.rstrip())
-                if len(buf) > 300: buf = buf[-300:]
-                with run_lock: running_task["output"] = "\n".join(buf)
-            proc.wait()
+            proc = subprocess.Popen(
+                ["/bin/bash", f"{SCRIPT_DIR}/maa-auto-update.sh"],
+                **_bg_popen_kwargs(env),
+            )
             with run_lock:
-                running_task["output"] += f"\n\n--- 结束 (exit={proc.returncode}) ---"
-                running_task["pid"] = None
+                running_task["pid"] = proc.pid
+            buf = []
+            try:
+                for line in proc.stdout:
+                    buf.append(line.rstrip())
+                    if len(buf) > 300:
+                        buf = buf[-300:]
+                    with run_lock:
+                        running_task["output"] = "\n".join(buf)
+            finally:
+                close_stdout = getattr(proc.stdout, "close", None)
+                if callable(close_stdout):
+                    close_stdout()
+            return_code = proc.wait()
+            with run_lock:
+                running_task["output"] += f"\n\n--- 结束 (exit={return_code}) ---"
                 running_task["active"] = False
+                running_task["pid"] = None
         except Exception as e:
             with run_lock:
                 running_task["output"] += f"\n异常: {e}"
-                running_task["pid"] = None
                 running_task["active"] = False
-    threading.Thread(target=worker, daemon=True).start()
+                running_task["pid"] = None
+
+    try:
+        threading.Thread(target=worker, daemon=True).start()
+    except Exception as e:
+        with run_lock:
+            running_task["output"] += f"\n线程启动失败: {e}"
+            running_task["active"] = False
+            running_task["pid"] = None
+        return False
     return True
 
 
@@ -1916,15 +2393,21 @@ def open_client_store_on_device(client_type):
 
 def update_apk_bg(force=False, force_official=False, open_store=False, client_type=""):
     global running_task
-    with run_lock:
-        if running_task["active"]: return False
     target_client = "Official" if force_official else (client_type or resolve_active_client(CONFIG_DIR)[0])
+    with run_lock:
+        if running_task["active"]:
+            return False
+        running_task = {
+            "active": True,
+            "task": f"检查/更新明日方舟 ({target_client})",
+            "weekday": "",
+            "start_time": datetime.now().strftime("%H:%M:%S"),
+            "pid": None,
+            "output": f"开始检查明日方舟客户端版本与更新 ({target_client})...\n",
+        }
+
     def worker():
         global running_task
-        with run_lock:
-            running_task = {"active": True, "task": f"检查/更新明日方舟 ({target_client})",
-                            "start_time": datetime.now().strftime("%H:%M:%S"),
-                            "pid": None, "output": f"开始检查明日方舟客户端版本与更新 ({target_client})...\n"}
         try:
             env = get_env()
             cmd = ["/bin/bash", f"{SCRIPT_DIR}/arknights-apk-update.sh", "--check"]
@@ -1937,23 +2420,39 @@ def update_apk_bg(force=False, force_official=False, open_store=False, client_ty
             if open_store:
                 cmd.append("--open-store")
             proc = popen_bg(cmd, env=env)
-            with run_lock: running_task["pid"] = proc.pid
-            buf = []
-            for line in proc.stdout:
-                buf.append(line.rstrip())
-                if len(buf) > 300: buf = buf[-300:]
-                with run_lock: running_task["output"] = "\n".join(buf)
-            proc.wait()
             with run_lock:
-                running_task["output"] += f"\n\n--- 结束 (exit={proc.returncode}) ---"
-                running_task["pid"] = None
+                running_task["pid"] = proc.pid
+            buf = []
+            try:
+                for line in proc.stdout:
+                    buf.append(line.rstrip())
+                    if len(buf) > 300:
+                        buf = buf[-300:]
+                    with run_lock:
+                        running_task["output"] = "\n".join(buf)
+            finally:
+                close_stdout = getattr(proc.stdout, "close", None)
+                if callable(close_stdout):
+                    close_stdout()
+            return_code = proc.wait()
+            with run_lock:
+                running_task["output"] += f"\n\n--- 结束 (exit={return_code}) ---"
                 running_task["active"] = False
+                running_task["pid"] = None
         except Exception as e:
             with run_lock:
                 running_task["output"] += f"\n异常: {e}"
-                running_task["pid"] = None
                 running_task["active"] = False
-    threading.Thread(target=worker, daemon=True).start()
+                running_task["pid"] = None
+
+    try:
+        threading.Thread(target=worker, daemon=True).start()
+    except Exception as e:
+        with run_lock:
+            running_task["output"] += f"\n线程启动失败: {e}"
+            running_task["active"] = False
+            running_task["pid"] = None
+        return False
     return True
 
 
@@ -1971,325 +2470,58 @@ def get_html():
 (() => {
   let saved = null;
   try { saved = localStorage.getItem('maa-webui-theme'); } catch (_) {}
-  const preferred = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
-  document.documentElement.dataset.theme = saved === 'light' || saved === 'dark' ? saved : preferred;
+  document.documentElement.dataset.theme = saved === 'light' ? 'light' : 'dark';
 })();
 </script>
 <style>
-:root{--bg:#0c0e14;--s1:#141722;--s2:#1c2030;--s3:#252a3a;--bd:#2e3450;--t1:#e8ecf4;--t2:#8890a8;--ac:#5b7fff;--ac2:#4466ee;--gn:#4ade80;--rd:#f87171;--yl:#fbbf24;--or:#fb923c;--r:10px}
-*{margin:0;padding:0;box-sizing:border-box}
-body{font-family:'Segoe UI',system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--t1);line-height:1.5;overflow-x:hidden}
-.hdr{background:linear-gradient(135deg,#161b2e,#1e2440);border-bottom:1px solid var(--bd);padding:12px 20px;display:flex;align-items:center;gap:14px}
-.hdr h1{font-size:18px;font-weight:600}.hdr h1 em{color:var(--ac);font-style:normal}
-.hdr .ver{color:var(--t2);font-size:12px;margin-left:auto}
-.nav{display:flex;gap:3px;padding:8px 20px;background:var(--s1);border-bottom:1px solid var(--bd);flex-wrap:wrap}
-.nav a{padding:7px 16px;border-radius:7px;text-decoration:none;color:var(--t2);font-size:13px;font-weight:500;transition:.2s}
-.nav a:hover{background:var(--s2);color:var(--t1)}.nav a.on{background:var(--ac2);color:#fff}
-.wrap{max-width:1200px;margin:0 auto;padding:20px}
-.card{background:var(--s1);border:1px solid var(--bd);border-radius:var(--r);padding:18px;margin-bottom:16px}
-.card h2{font-size:15px;font-weight:600;margin-bottom:14px;padding-bottom:10px;border-bottom:1px solid var(--bd);display:flex;align-items:center;gap:8px}
-.row{display:flex;gap:16px;flex-wrap:wrap}
-.col-l{flex:0 0 340px;min-width:280px}.col-r{flex:1;min-width:300px}
-@media(max-width:750px){.col-l,.col-r{flex:1 1 100%}}
-/* task list */
-.tl{list-style:none}.tl li{display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:8px;cursor:pointer;transition:.15s;border:2px solid transparent}
-.tl li:hover{background:var(--s2)}.tl li.sel{background:var(--s2);border-color:var(--ac)}
-.tl li .cb{width:18px;height:18px;accent-color:var(--ac);cursor:pointer;flex-shrink:0}
-.tl li .tn{flex:1;font-size:14px;user-select:none}.tl li .tn.off{color:var(--t2);text-decoration:line-through}
-.tl li .gear{width:28px;height:28px;border:none;background:none;color:var(--t2);cursor:pointer;font-size:16px;border-radius:6px;transition:.15s;display:flex;align-items:center;justify-content:center}
-.tl li .gear:hover{background:var(--s3);color:var(--t1)}
-.tl li .arrows{display:flex;flex-direction:column;gap:1px}
-.tl li .arrows button{border:none;background:none;color:var(--t2);cursor:pointer;font-size:10px;padding:0 3px;line-height:1}
-.tl li .arrows button:hover{color:var(--t1)}
-.tbar{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center}
-.tbar select,.tbar button{padding:6px 12px;border-radius:6px;font-size:13px;border:1px solid var(--bd);background:var(--s2);color:var(--t1);cursor:pointer}
-.tbar button:hover{background:var(--s3)}
-.tbar .start{background:var(--ac2);color:#fff;border:none;padding:8px 24px;font-size:14px;font-weight:600;border-radius:8px;margin-top:6px;width:100%}
-.tbar .start:hover{background:var(--ac)}.tbar .start:disabled{opacity:.5;cursor:not-allowed}
-/* settings panel */
-.sp{animation:fadeIn .2s}.sp h3{font-size:14px;color:var(--ac);margin-bottom:12px}
-@keyframes fadeIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
-.fg{margin-bottom:12px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.fg label{font-size:13px;color:var(--t2);min-width:80px}
-.fg input[type=number],.fg input[type=text],.fg select{padding:6px 10px;border-radius:6px;border:1px solid var(--bd);background:var(--s3);color:var(--t1);font-size:13px;width:160px}
-.fg input[type=checkbox]{accent-color:var(--ac);width:16px;height:16px}
-.fg .hint{font-size:11px;color:var(--t2);width:100%;margin-left:90px;margin-top:-4px}
-/* activity tip */
-.atip{background:linear-gradient(135deg,rgba(91,127,255,.08),rgba(74,222,128,.06));border:1px solid rgba(91,127,255,.2);border-radius:8px;padding:12px 14px;margin-top:12px;font-size:12px;color:var(--t2);line-height:1.7}
-.atip b{color:var(--t1)}.atip .tag{display:inline-block;background:var(--ac2);color:#fff;padding:1px 8px;border-radius:4px;font-size:11px;margin-right:6px}
-/* status */
-.sg{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}
-.si{background:var(--s2);border-radius:8px;padding:12px}.si .lb{font-size:11px;color:var(--t2);margin-bottom:3px}.si .vl{font-size:13px;font-weight:500}
-.badge{display:inline-block;padding:2px 10px;border-radius:10px;font-size:11px;font-weight:600}
-.badge.ok{background:rgba(74,222,128,.15);color:var(--gn)}.badge.err{background:rgba(248,113,113,.15);color:var(--rd)}.badge.run{background:rgba(91,127,255,.15);color:var(--ac)}
-.btn-row{display:flex;gap:8px;margin-top:14px;flex-wrap:wrap}
-.btn{padding:8px 18px;border:none;border-radius:7px;font-size:13px;font-weight:500;cursor:pointer;transition:.2s;display:inline-flex;align-items:center;gap:5px}
-.btn-p{background:var(--ac2);color:#fff}.btn-p:hover{background:var(--ac)}
-.btn-s{background:var(--s2);color:var(--t2);border:1px solid var(--bd)}.btn-s:hover{background:var(--s3);color:var(--t1)}
-.btn:disabled{opacity:.5;cursor:not-allowed}
-.logbox{width:100%;max-height:420px;overflow:auto;padding:12px;background:#080a10;color:#8a92a8;border:1px solid var(--bd);border-radius:8px;font-family:Consolas,monospace;font-size:11px;line-height:1.6;white-space:pre-wrap;word-break:break-all}
-textarea{width:100%;min-height:300px;padding:14px;background:#0a0d16;color:#b8c0d6;border:1px solid var(--bd);border-radius:8px;font-family:'JetBrains Mono',Consolas,monospace;font-size:12px;line-height:1.7;resize:vertical}
-textarea:focus{outline:none;border-color:var(--ac)}
-.msg{padding:10px 14px;border-radius:7px;margin-bottom:14px;font-size:13px}
-.msg.ok{background:rgba(74,222,128,.08);border:1px solid rgba(74,222,128,.25);color:var(--gn)}
-.msg.err{background:rgba(248,113,113,.08);border:1px solid rgba(248,113,113,.25);color:var(--rd)}
-.tabs{display:flex;gap:2px;margin-bottom:14px}.tabs button{padding:6px 16px;border:1px solid var(--bd);background:var(--s2);color:var(--t2);border-radius:7px 7px 0 0;cursor:pointer;font-size:13px;border-bottom:none}
-.tabs button.on{background:var(--s1);color:var(--ac);font-weight:600}
-.help{margin-top:10px;padding:10px;background:var(--s2);border-radius:7px;font-size:11px;color:var(--t2);line-height:1.8}
-/* infrast plan library */
-.infrast-library,.infrast-details{min-width:0;max-width:100%;overflow-wrap:anywhere}
-.infrast-library-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-top:14px}
-.infrast-file{background:var(--s2);border:1px solid var(--bd);border-radius:8px;padding:14px;min-width:0;text-align:left;color:var(--t1)}
-button.infrast-file{cursor:pointer;transition:.15s}button.infrast-file:hover{border-color:var(--ac);background:var(--s3)}button.infrast-file.on{border-color:var(--ac);box-shadow:0 0 0 1px var(--ac)}
-.infrast-file .meta,.infrast-plan-meta,.infrast-room-meta{font-size:11px;color:var(--t2);line-height:1.8}
-.infrast-file .title{font-size:14px;font-weight:600;margin:4px 0}.infrast-file.invalid{border-color:rgba(248,113,113,.45)}
-.infrast-shifts{display:flex;gap:8px;overflow-x:auto;max-width:100%;padding:2px 0 10px;scrollbar-width:thin}
-.infrast-shifts .btn{flex:0 0 auto}
-.infrast-facility{margin-top:16px}.infrast-facility h3{font-size:13px;color:var(--ac);margin-bottom:8px}
-.infrast-room-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}
-.infrast-room{background:var(--s2);border:1px solid var(--bd);border-radius:8px;padding:12px;min-width:0}
-.infrast-room h4{font-size:12px;margin-bottom:8px}.infrast-room dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:5px 9px;font-size:11px}
-.infrast-room dt{color:var(--t2)}.infrast-room dd{min-width:0;overflow-wrap:anywhere}
-.infrast-plan-options{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-top:14px}
-.infrast-option{background:var(--s2);border-radius:8px;padding:12px;font-size:11px;line-height:1.8;min-width:0}
-@media(max-width:750px){.infrast-room-grid{grid-template-columns:1fr}.infrast-library-grid,.infrast-plan-options{grid-template-columns:1fr}}
-/* Stage C weekly schedule */
-.isched-shell{position:relative}.isched-toolbar{display:flex;gap:10px;align-items:end;flex-wrap:wrap;margin-top:14px}
-.isched-field{display:grid;gap:5px;min-width:150px}.isched-field span{font-size:11px;color:var(--t2)}
-.isched-field input,.isched-field select{min-height:38px;padding:8px 10px;border:1px solid var(--bd);border-radius:8px;background:var(--s2);color:var(--t1)}
-.isched-choice{display:flex;gap:6px;padding:4px;border:1px solid var(--bd);border-radius:10px;background:var(--s2)}
-.isched-choice button{border:0;border-radius:7px;padding:7px 12px;background:transparent;color:var(--t2);cursor:pointer}
-.isched-choice button[aria-pressed=true]{background:var(--ac2);color:#fff}
-.isched-confirm{display:grid;gap:8px;margin:12px 0}.isched-confirm label{display:flex;gap:8px;align-items:flex-start;font-size:12px;color:var(--t1)}
-.isched-alert{padding:10px 12px;border-radius:10px;border:1px solid rgba(248,113,113,.45);background:rgba(248,113,113,.08);color:var(--rd);font-size:12px}
-.isched-status{display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin:10px 0}.isched-badge{border-radius:999px;padding:3px 9px;font-size:11px;border:1px solid var(--bd);color:var(--t2)}
-.isched-badge.is-active{border-color:rgba(74,222,128,.4);color:var(--gn);background:rgba(74,222,128,.08)}
-.isched-badge.is-warning{border-color:rgba(251,191,36,.4);color:var(--yl);background:rgba(251,191,36,.08)}
-.isched-grid-scroll{overflow-x:auto;max-width:100%;border:1px solid var(--bd);border-radius:12px;background:var(--s2);scrollbar-width:thin}
-.infrast-schedule-grid{display:grid;grid-template-columns:70px repeat(7,minmax(156px,1fr));min-width:1162px}
-.isched-grid-head,.isched-time,.isched-cell{min-width:0;border-right:1px solid var(--bd);border-bottom:1px solid var(--bd)}
-.isched-grid-head{position:sticky;top:0;z-index:2;padding:9px;background:#202538;font-size:12px;font-weight:600}
-.isched-time{padding:10px 8px;color:var(--t2);font:11px Consolas,monospace;background:#181c2a}
-.isched-cell{min-height:96px;padding:7px;background:transparent;color:var(--t1);text-align:left;cursor:pointer}
-.isched-cell:hover,.isched-cell:focus-visible{outline:0;background:var(--s3);box-shadow:inset 0 0 0 2px var(--ac)}
-.isched-cell strong{display:block;font-size:12px;margin-bottom:4px}.isched-cell small{display:block;color:var(--t2);line-height:1.5}
-.isched-empty{padding:28px;text-align:center;color:var(--t2);font-size:12px}
-.isched-diff{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;margin-top:10px}
-.isched-diff code{display:block;padding:9px;border-radius:8px;background:#0a0d16;color:var(--t2);font-size:10px;overflow-wrap:anywhere}
-.isched-drawer-backdrop{position:fixed;inset:0;z-index:20;background:rgba(0,0,0,.45)}
-.isched-drawer{position:fixed;z-index:21;right:0;top:0;width:min(520px,92vw);height:100dvh;overflow:auto;padding:20px;background:var(--s1);border-left:1px solid var(--bd);box-shadow:-18px 0 54px rgba(0,0,0,.32)}
-.isched-drawer-head{display:flex;align-items:start;justify-content:space-between;gap:12px;margin-bottom:14px}.isched-drawer-head button{flex:0 0 auto}
-.isched-adoption{display:grid;gap:7px;margin-top:8px}.isched-adoption label{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px;align-items:start;font-size:11px}
-.isched-adoption code{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--t2)}
-.isched-loading{min-height:120px;padding:30px;background:linear-gradient(90deg,var(--s2),var(--s3),var(--s2));background-size:220% 100%;color:var(--t2)}
-@media(max-width:750px){.isched-drawer{width:100vw}.isched-toolbar{align-items:stretch}.isched-field{width:100%}.isched-choice{width:100%}.isched-choice button{flex:1}}
-@media(prefers-reduced-motion:reduce){.isched-cell,.isched-choice button{transition:none}}
-/* 2026 control-console redesign */
-:root{
-  color-scheme:dark;
-  --page-bg:#0a1422;--sidebar-bg:#0c1725;--surface:#101c2c;--surface-raised:#142235;--surface-muted:#19283c;
-  --border:#2a3b50;--text:#f4f7fb;--text-muted:#a4b0c1;--accent:#3976f6;--accent-strong:#2862df;
-  --accent-soft:#18345f;--code-bg:#08111e;
-  --success:#42c477;--danger:#ef6b73;--warning:#e9b64f;--shadow:0 18px 48px rgba(0,0,0,.18);
-  --bg:var(--page-bg);--s1:var(--surface);--s2:var(--surface-raised);--s3:var(--surface-muted);--bd:var(--border);
-  --t1:var(--text);--t2:var(--text-muted);--ac:var(--accent);--ac2:var(--accent-strong);--gn:var(--success);--rd:var(--danger);--yl:var(--warning);--r:8px;
-}
-[data-theme="light"]{
-  color-scheme:light;
-  --page-bg:#f6f8fb;--sidebar-bg:#ffffff;--surface:#ffffff;--surface-raised:#f8fafc;--surface-muted:#eef2f7;
-  --border:#d9e0ea;--text:#101722;--text-muted:#637083;--accent:#2f6df6;--accent-strong:#225bd7;
-  --accent-soft:#e7efff;--code-bg:#f4f6f9;
-  --success:#239a56;--danger:#d44752;--warning:#9d6e13;--shadow:0 18px 48px rgba(20,35,60,.08);
-}
-html,body{min-height:100%;background:var(--page-bg)}
-body{font-family:"Segoe UI","Microsoft YaHei UI",system-ui,-apple-system,sans-serif;letter-spacing:.01em}
-button,input,select,textarea{font:inherit}
-button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-.app-shell{min-height:100vh;display:grid;grid-template-columns:224px minmax(0,1fr)}
-.sidebar{position:sticky;top:0;height:100vh;display:flex;flex-direction:column;background:var(--sidebar-bg);border-right:1px solid var(--border);z-index:10}
-.brand{height:88px;display:flex;align-items:center;padding:0 28px;border-bottom:1px solid var(--border);font-size:22px;font-weight:720;letter-spacing:.02em;white-space:nowrap}
-.nav{display:flex;flex-direction:column;gap:8px;padding:22px 14px;background:transparent;border:0;flex-wrap:nowrap;overflow:auto}
-.nav a{display:block;padding:13px 16px;border-radius:7px;color:var(--text-muted);font-size:15px;font-weight:520;white-space:nowrap}
-.nav a:hover{background:var(--surface-raised);color:var(--text)}
-.nav a.on{background:var(--accent-strong);color:#fff;box-shadow:0 8px 24px rgba(47,109,246,.24)}
-.sidebar-foot{margin-top:auto;padding:18px 28px;color:var(--text-muted);font-size:11px;border-top:1px solid var(--border)}
-.workspace{min-width:0}
-.topbar{min-height:88px;padding:18px 32px;display:flex;align-items:center;justify-content:space-between;gap:24px;border-bottom:1px solid var(--border);background:var(--page-bg)}
-.page-kicker{font-size:11px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.13em;margin-bottom:3px}
-.topbar h1{font-size:24px;font-weight:680;line-height:1.2}
-.topbar-meta{display:flex;align-items:center;justify-content:flex-end;gap:14px;color:var(--text-muted);font-size:13px;text-align:right}
-.theme-toggle{min-width:74px;padding:8px 12px;border:1px solid var(--border);border-radius:7px;background:var(--surface);color:var(--text);cursor:pointer}
-.theme-toggle:hover{border-color:var(--accent);color:var(--accent)}
-.wrap{max-width:1320px;margin:0 auto;padding:28px 32px 48px}
-.card{box-shadow:none;padding:20px;border-radius:8px;margin-bottom:18px}
-.card h2{font-size:16px;margin-bottom:16px;padding-bottom:12px}
-.atip{background:var(--surface-raised);border-color:var(--border)}
-.logbox,textarea,.isched-diff code{background:var(--code-bg);color:var(--text-muted)}
-[data-theme="light"] .logbox,[data-theme="light"] textarea,[data-theme="light"] .isched-diff code{background:#f4f6f9;color:#39465a}
-.page-head{display:flex;align-items:flex-start;justify-content:space-between;gap:20px;margin-bottom:20px}
-.page-head h2{font-size:28px;line-height:1.2}.page-head p{margin-top:7px;color:var(--text-muted);font-size:13px}
-.eyebrow{font-size:13px;color:var(--text-muted);margin-bottom:8px}
-.hero-stage{font-size:52px;font-weight:760;line-height:1.08;letter-spacing:-.03em;margin-bottom:10px}
-.hero-sub{color:var(--text-muted);font-size:15px}
-.hero-actions{margin-top:20px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.hero-actions select{min-height:38px;padding:7px 10px;border:1px solid var(--border);border-radius:7px;background:var(--surface-raised);color:var(--text)}
-.week-strip{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));border:1px solid var(--border);border-radius:8px;overflow:hidden}
-.week-day{position:relative;min-width:0;padding:16px 10px;text-align:center;background:var(--surface);border:0;border-right:1px solid var(--border);color:var(--text);cursor:pointer}
-.week-day:last-child{border-right:0}.week-day:hover{background:var(--surface-raised)}
-.week-day.is-today .day-name{color:var(--accent);font-weight:650}
-.week-day.is-selected{background:var(--accent-soft);box-shadow:inset 0 0 0 1px var(--accent)}
-.week-day .day-name,.week-day .day-date{display:block;font-size:12px;color:var(--text-muted)}
-.week-day .day-stage{display:block;margin-top:12px;font-size:21px;font-weight:720;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.week-day .day-drop{display:block;margin-top:3px;font-size:11px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.dashboard-grid{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(280px,.7fr);gap:18px}
-.shift-summary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0}
-.shift-block{padding:4px 18px 4px 0}.shift-block+.shift-block{padding-left:22px;border-left:1px solid var(--border)}
-.shift-label{font-size:12px;color:var(--text-muted)}.shift-name{font-size:30px;font-weight:720;margin-top:8px}.shift-time{font-size:12px;color:var(--text-muted);margin-top:4px}
-.status-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1px;background:var(--border);border:1px solid var(--border);border-radius:8px;overflow:hidden}
-.status-item{padding:16px;background:var(--surface);text-align:center}.status-item strong{display:block;font-size:13px}.status-item span{display:block;margin-top:4px;font-size:11px;color:var(--text-muted)}
-.weekly-toolbar{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
-.switch-label{display:flex;align-items:center;gap:10px;color:var(--text-muted);font-size:13px}.switch-label input{width:38px;height:20px;accent-color:var(--accent)}
-.weekly-editor{display:grid;grid-template-columns:minmax(260px,.9fr) minmax(320px,1.4fr);gap:0;padding:0;overflow:hidden}
-.weekly-editor>section{padding:22px}.weekly-editor>section+section{border-left:1px solid var(--border)}
-.section-title{font-size:18px;font-weight:650;margin-bottom:18px;padding-left:12px;border-left:4px solid var(--accent)}
-.stage-select{width:100%;min-height:44px;padding:9px 12px;border:1px solid var(--border);border-radius:7px;background:var(--surface-raised);color:var(--text)}
-.stage-validation{margin-top:9px;font-size:12px}.stage-validation.open{color:var(--success)}.stage-validation.invalid{color:var(--danger)}.stage-validation.unknown{color:var(--warning)}
-.info-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.info-box{padding:14px;border:1px solid var(--border);border-radius:7px;background:var(--surface-raised)}.info-box span{display:block;font-size:11px;color:var(--text-muted)}.info-box strong{display:block;margin-top:5px;font-size:14px}
-.weekly-actions{display:flex;justify-content:flex-end;gap:10px;flex-wrap:wrap;margin:18px 0}
-.advanced-panel{margin-top:18px}.advanced-panel summary{cursor:pointer;padding:16px 20px;border:1px solid var(--border);border-radius:8px;background:var(--surface);font-weight:600}.advanced-panel[open] summary{border-radius:8px 8px 0 0}.advanced-panel .advanced-body{padding-top:16px}
-.isched-overview{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(300px,.8fr);gap:18px}
-.isched-days{display:grid;grid-template-columns:repeat(7,1fr);border:1px solid var(--border);border-radius:8px;overflow:hidden;margin-bottom:20px}
-.isched-day{padding:12px 8px;border:0;border-right:1px solid var(--border);background:var(--surface);color:var(--text);cursor:pointer}.isched-day:last-child{border-right:0}.isched-day.is-selected{color:var(--accent);background:var(--accent-soft);box-shadow:inset 0 -3px var(--accent)}
-.isched-timeline{padding:18px 14px 24px;border:1px solid var(--border);border-radius:8px;background:var(--surface-raised);overflow:hidden}
-.timeline-scale{display:flex;justify-content:space-between;color:var(--text-muted);font-size:10px}.timeline-track{position:relative;height:112px;margin:12px 2px 0;border-top:1px solid var(--border);border-bottom:1px solid var(--border)}
-.timeline-line{position:absolute;left:0;right:0;top:48px;height:5px;background:var(--accent)}
-.timeline-marker{position:absolute;top:41px;width:16px;height:16px;border:3px solid var(--surface);border-radius:50%;background:var(--accent);transform:translateX(-50%);box-shadow:0 0 0 1px var(--accent);cursor:pointer}
-.timeline-marker span{position:absolute;top:22px;left:50%;transform:translateX(-50%);width:100px;text-align:center;color:var(--text);font-size:11px}.timeline-marker small{display:block;color:var(--accent);font-size:10px;margin-top:2px}
-.personnel-panel{padding:22px}.personnel-panel h3{font-size:25px;color:var(--accent);margin-bottom:4px}.personnel-panel .infrast-facility{margin-top:18px}
-.personnel-note{padding:12px;border:1px solid var(--border);border-radius:7px;color:var(--text-muted);font-size:11px;line-height:1.7;margin-top:16px}
-.personnel-room{margin-top:14px}.personnel-room h4{font-size:12px;color:var(--text-muted);margin-bottom:7px}.personnel-line{display:flex;align-items:flex-start;gap:8px;margin-top:6px;font-size:12px}.personnel-line>span:first-child{flex:0 0 54px;color:var(--text-muted)}.operator-chips{display:flex;gap:5px;flex-wrap:wrap}.operator-chip{padding:3px 7px;border:1px solid var(--border);border-radius:5px;background:var(--surface-raised);white-space:nowrap}
-/* Cultivation goals */
-.cult-toolbar{display:flex;flex-wrap:wrap;gap:14px;align-items:flex-end}
-.cult-field{display:flex;flex-direction:column;gap:6px;min-width:150px;flex:1 1 150px}
-.cult-field label{font-size:12px;color:var(--text-muted)}
-.cult-field input[type=text],.cult-field input[type=search],.cult-field select{padding:10px 12px;border:1px solid var(--border);border-radius:7px;background:var(--surface-raised);color:var(--text);font-size:14px;font-family:inherit}
-.cult-switch{display:flex;align-items:center;gap:9px;font-size:14px}
-.cult-grid{display:grid;grid-template-columns:minmax(300px,1fr) minmax(320px,1.25fr);gap:18px;align-items:start}
-.cult-card{border:1px solid var(--border);border-radius:9px;padding:16px;background:var(--surface)}
-.cult-section-title{font-size:15px;font-weight:600;margin-bottom:10px}
-.cult-goal{border:1px solid var(--border);border-radius:9px;padding:14px;background:var(--surface-raised);margin-top:12px}
-.cult-goal.is-completed{opacity:.65}
-.cult-goal-head{display:flex;justify-content:space-between;gap:10px;align-items:baseline;flex-wrap:wrap}
-.cult-goal-name{font-size:16px;font-weight:600}
-.cult-goal-meta{font-size:12px;color:var(--text-muted);margin-top:4px;line-height:1.8}
-.cult-goal-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
-.cult-tag{display:inline-block;padding:2px 8px;border-radius:999px;border:1px solid var(--border);font-size:11px;color:var(--text-muted);margin-left:6px}
-.cult-tag.is-ready{border-color:#2eb67d;background:rgba(46,182,125,.15);color:#2eb67d;font-weight:600}
-.cult-tag.is-craft{border-color:#38bdf8;background:rgba(56,189,248,.15);color:#38bdf8;font-weight:600}
-.cult-tag.is-lack{border-color:#e5484d;background:rgba(229,72,77,.2);color:#ff6b6b;font-weight:700}
-.cult-lack-pill{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:6px;background:rgba(229,72,77,.2);border:1px solid #e5484d;color:#ff6b6b;font-weight:700;font-size:12px;margin:2px 6px 2px 0}
-.cult-craft-pill{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:6px;background:rgba(56,189,248,.14);border:1px solid rgba(56,189,248,.6);color:#38bdf8;font-weight:600;font-size:12px;margin:2px 6px 2px 0}
-.cult-ok-pill{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:6px;background:rgba(46,182,125,.14);border:1px solid rgba(46,182,125,.55);color:#2eb67d;font-weight:600;font-size:12px;margin:2px 6px 2px 0}
-.cult-empty{padding:22px;border:1px dashed var(--border);border-radius:9px;color:var(--text-muted);font-size:13px;text-align:center}
-.cult-list{margin:8px 0 0;padding-left:18px;font-size:13px;line-height:1.9}
-.cult-warn{margin-top:14px;padding:12px 14px;border:1px solid var(--border);border-left:3px solid var(--accent-strong);border-radius:7px;background:var(--surface-raised);font-size:12px;line-height:1.85;color:var(--text-muted)}
-.cult-note{font-size:12px;color:var(--text-muted);line-height:1.85}
-.cult-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:14px}
-.cult-error{color:#e5484d;font-size:13px;margin-top:10px}
-.cult-result{padding:9px 11px;border-radius:7px;background:var(--surface-raised);border:1px solid var(--border);font-size:12px;margin-top:10px}
-.cult-picker{display:grid;grid-template-columns:repeat(auto-fill,minmax(178px,1fr));gap:10px;margin-top:12px;max-height:430px;overflow:auto}
-.cult-pick-card,.cult-mastery-card{display:flex;flex-direction:column;align-items:flex-start;gap:4px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--surface-raised);color:var(--text);cursor:pointer;text-align:left;font-family:inherit}
-.cult-pick-card:hover:not([disabled]),.cult-pick-card.is-selected,.cult-mastery-card:hover:not([disabled]),.cult-mastery-card.is-selected{border-color:var(--accent-strong);box-shadow:0 0 0 1px var(--accent-strong)}
-.cult-pick-card[disabled],.cult-mastery-card[disabled]{opacity:.55;cursor:not-allowed}
-.cult-pick-head{display:flex;align-items:center;gap:10px;width:100%}
-.cult-avatar{width:40px;height:40px;border-radius:8px;object-fit:cover;flex-shrink:0;background:var(--surface);border:1px solid var(--border)}
-.cult-pick-name{font-size:14px;font-weight:600}
-.cult-pick-meta{font-size:11px;color:var(--text-muted)}
-.cult-mat-box{margin-top:10px;padding:12px;border-radius:9px;border:1px solid var(--border);background:var(--surface-raised);font-size:12px;line-height:1.65}
-.cult-mat-box.is-ok{border-left:4px solid #2eb67d;background:rgba(46,182,125,.05)}
-.cult-mat-box.is-craft{border-left:4px solid #38bdf8;background:rgba(56,189,248,.05)}
-.cult-mat-box.is-lack{border:1.5px solid rgba(229,72,77,.65);border-left:5px solid #e5484d;background:rgba(229,72,77,.08)}
-.cult-mat-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(228px,1fr));gap:8px;margin-top:8px}
-.cult-mat-item{padding:9px 11px;border-radius:8px;border:1px solid var(--border);background:var(--surface);display:flex;flex-direction:column;gap:4px}
-.cult-mat-item.is-lack{border:1.5px solid #e5484d;background:rgba(229,72,77,.14);box-shadow:0 0 0 1px rgba(229,72,77,.2)}
-.cult-mat-item.is-craft{border:1px solid rgba(56,189,248,.55);background:rgba(56,189,248,.09)}
-.cult-mat-item.is-ok{border:1px solid rgba(46,182,125,.45);background:rgba(46,182,125,.07)}
-.cult-mat-item-head{display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:13px;font-weight:650}
-.cult-mat-badge{padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;white-space:nowrap}
-.cult-mat-badge.is-lack{background:#e5484d;color:#fff}
-.cult-mat-badge.is-craft{background:rgba(56,189,248,.22);border:1px solid #38bdf8;color:#38bdf8}
-.cult-mat-badge.is-ok{background:rgba(46,182,125,.2);border:1px solid #2eb67d;color:#2eb67d}
-.cult-mat-item-sub{font-size:11.5px;color:var(--text-muted);line-height:1.45}
-.cult-mat-item-lack{font-size:11.5px;color:#ff6b6b;font-weight:700;line-height:1.45}
-.cult-step-bar{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;padding-top:8px;border-top:1px dashed var(--border);align-items:center}
-.cult-sched-wrap{margin-top:12px;padding:12px 14px;border-radius:10px;border:1px solid var(--border);background:var(--surface-raised)}
-.cult-sched-wrap.is-off{opacity:.58}
-.cult-sched-head{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px}
-.cult-sched-title{font-size:13px;font-weight:700;color:var(--text)}
-.cult-sched-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:10px}
-.cult-sched-step{padding:11px 12px;border-radius:9px;border:1px solid var(--border);background:var(--surface);display:flex;flex-direction:column;gap:8px}
-.cult-sched-step-title{display:flex;align-items:center;gap:6px;font-size:12.5px;font-weight:700}
-.cult-sched-num{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:999px;background:rgba(56,189,248,.18);color:#38bdf8;font-size:11.5px;font-weight:800}
-.cult-sched-opt{display:flex;align-items:flex-start;gap:8px;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--surface-raised);cursor:pointer;font-size:12px;line-height:1.5;transition:border-color .15s,background .15s}
-.cult-sched-opt input[type="radio"]{margin-top:3px;flex-shrink:0}
-.cult-sched-opt.is-active{border-color:#38bdf8;background:rgba(56,189,248,.08)}
-.cult-sched-opt.is-disabled{opacity:.48;cursor:not-allowed}
-.cult-sched-opt-body{flex:1;min-width:0}
-.cult-sched-opt-title{font-weight:650;color:var(--text);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.cult-sched-opt-sub{font-size:11.5px;color:var(--text-muted);margin-top:2px;line-height:1.45}
-.cult-sched-preview{margin-top:6px;padding:7px 9px;border-radius:7px;border:1px dashed var(--border);background:var(--surface);font-size:11.5px;line-height:1.5}
-.cult-sched-flow{margin-top:10px;padding:8px 11px;border-radius:8px;border:1px solid rgba(56,189,248,.35);background:rgba(56,189,248,.06);font-size:12px;line-height:1.55}
-@media(max-width:900px){.cult-grid{grid-template-columns:1fr}}
-@media(max-width:1100px){.week-strip{grid-template-columns:repeat(4,1fr)}.week-day:nth-child(4){border-right:0}.week-day:nth-child(-n+4){border-bottom:1px solid var(--border)}.isched-overview,.dashboard-grid{grid-template-columns:1fr}}
-@media(max-width:900px){.app-shell{display:block}.sidebar{position:sticky;height:auto}.brand{height:60px;padding:0 20px}.nav{flex-direction:row;padding:8px 12px;overflow-x:auto;border-top:1px solid var(--border)}.nav a{padding:9px 13px}.sidebar-foot{display:none}.topbar{min-height:72px;padding:14px 20px}.wrap{padding:22px 20px 40px}}
-@media(max-width:640px){.topbar{align-items:flex-start}.topbar-meta{align-items:flex-end;flex-direction:column;gap:7px}.page-kicker{display:none}.topbar h1{font-size:20px}.wrap{padding:18px 14px 36px}.page-head{display:block}.page-head h2{font-size:24px}.hero-stage{font-size:38px}.week-strip{grid-template-columns:repeat(2,1fr)}.week-day{border-bottom:1px solid var(--border)}.week-day:nth-child(even){border-right:0}.week-day:nth-child(7){grid-column:1/-1}.dashboard-grid,.weekly-editor,.info-grid{grid-template-columns:1fr}.weekly-editor>section+section{border-left:0;border-top:1px solid var(--border)}.shift-summary,.status-row{grid-template-columns:1fr}.shift-block+.shift-block{padding:16px 0 0;border-left:0;border-top:1px solid var(--border)}.status-item{text-align:left}.isched-days{grid-template-columns:repeat(4,1fr)}.isched-day{border-bottom:1px solid var(--border)}.isched-day:nth-child(4){border-right:0}.isched-day:nth-child(7){grid-column:3/5}.hero-actions,.weekly-actions{align-items:stretch;flex-direction:column}.hero-actions .btn,.weekly-actions .btn,.hero-actions select{width:100%;justify-content:center}}
-.pill-group{display:flex;flex-wrap:wrap;gap:6px;flex:1;min-width:210px}
-.pill-btn{padding:5px 11px;border-radius:999px;border:1px solid var(--bd);background:var(--s2);color:var(--t2);font-size:12px;cursor:pointer;transition:.15s;min-height:30px;display:inline-flex;align-items:center;gap:4px}
-.pill-btn:hover{border-color:var(--ac);color:var(--t1)}
-.pill-btn.on{background:rgba(91,127,255,.18);border-color:var(--ac);color:var(--t1);font-weight:600}
-.chip-selected{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
-.chip-tag{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:6px;background:rgba(91,127,255,.16);border:1px solid var(--ac);color:var(--t1);font-size:12px}
-.chip-tag button{border:none;background:none;color:var(--t2);cursor:pointer;font-size:13px;line-height:1;padding:0 2px}
-.chip-tag button:hover{color:var(--rd)}
-.chip-add-row{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
-.chip-add-row input[type=text]{flex:1;min-width:160px;max-width:260px}
-.rt-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px}
-.rt-chan{background:var(--s2);border:1px solid var(--bd);border-radius:8px;padding:12px;margin-bottom:10px}
-.rt-chan-hd{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;font-weight:600;font-size:13.5px}
-.rt-badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;background:var(--s3);color:var(--t2)}
-.rt-badge.ok{background:rgba(74,222,128,.16);color:var(--gn)}
-.rt-badge.warn{background:rgba(251,191,36,.16);color:var(--yl)}
-.slot-list{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
-.slot-chip{display:inline-flex;align-items:center;gap:6px;background:var(--s2);border:1px solid var(--bd);border-radius:8px;padding:5px 8px}
-.slot-chip input[type=time]{border:1px solid var(--bd);background:var(--s3);color:var(--t1);border-radius:6px;padding:4px 6px;font-size:13px}
-.snap-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:8px;margin-bottom:10px}
-.snap-item{text-align:left;padding:8px 10px;border-radius:8px;border:1px solid var(--bd);background:var(--s2);color:var(--t1);cursor:pointer;font-size:12px;transition:.15s}
-.snap-item:hover,.snap-item.on{border-color:var(--ac);background:rgba(91,127,255,.12)}
-.snap-preview{margin-top:10px;background:var(--s2);border:1px solid var(--bd);border-radius:8px;padding:10px;text-align:center}
-.snap-preview img{max-width:100%;max-height:460px;border-radius:6px;border:1px solid var(--bd)}
+/* __WEBUI_STYLESHEET__ */
 </style>
 </head>
 <body>
 
 <div class="app-shell">
   <aside class="sidebar">
-    <div class="brand">MAA 控制台</div>
+    <div class="brand">
+      <div class="brand-left">
+        <span class="brand-mark" aria-hidden="true"><svg class="icon icon-sm" viewBox="0 0 24 24"><polygon points="12 2 22 12 12 22 2 12"/></svg></span>
+        <span>MAA 控制台</span>
+      </div>
+      <div class="brand-right">
+        <button type="button" class="btn-danger-isolated mobile-kill-btn" id="mobileKillBtn" onclick="doKill()" disabled><svg class="icon icon-xs" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>停止任务</button>
+        <span class="live-dot" id="shellLiveDot">ONLINE</span>
+      </div>
+    </div>
     <nav class="nav" aria-label="主导航">
+      <div class="nav-section">核心调度</div>
       <a href="#" onclick="go('home');return false" id="n_home">首页</a>
+      <a href="#" onclick="go('cultivation');return false" id="n_cultivation">培养目标</a>
       <a href="#" onclick="go('weekly');return false" id="n_weekly">周计划</a>
       <a href="#" onclick="go('infrast-plans');return false" id="n_infrast-plans">基建排班</a>
-      <a href="#" onclick="go('cultivation');return false" id="n_cultivation">培养目标</a>
+      <div class="nav-section">运维与底层</div>
       <a href="#" onclick="go('tasks');return false" id="n_tasks">任务配置</a>
       <a href="#" onclick="go('logs');return false" id="n_logs">日志</a>
       <a href="#" onclick="go('cron');return false" id="n_cron">定时</a>
       <a href="#" onclick="go('conn');return false" id="n_conn">设置</a>
     </nav>
-    <div class="sidebar-foot">MAA <span id="ver"></span></div>
+    <div class="sidebar-telemetry" id="shellTelemetry">
+      <div class="tel-row"><span>ADB</span><b id="telAdb">--</b></div>
+      <div class="tel-row"><span>STARTUP</span><b id="telHealth">--</b></div>
+      <div class="tel-row"><span>TASK</span><b id="telTask">空闲</b></div>
+    </div>
+    <div class="sidebar-danger">
+      <div class="danger-meta"><span>危险操作隔离区</span><span class="mono" id="shellLockState">LOCK IDLE</span></div>
+      <button type="button" class="btn-danger-isolated" id="shellKillBtn" onclick="doKill()" disabled><svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>停止运行中任务</button>
+    </div>
+    <div class="sidebar-foot"><span>MAA <span id="ver"></span></span><span class="mono">:8088</span></div>
   </aside>
   <section class="workspace">
     <header class="topbar">
-      <div><div class="page-kicker">MAA 自动化</div><h1 id="pageTitle">任务配置</h1></div>
-      <div class="topbar-meta"><span id="dateContext"></span><button class="theme-toggle" id="themeToggle" onclick="toggleTheme()">浅色</button></div>
+      <div class="topbar-title-group"><h1 id="pageTitle">任务配置</h1></div>
+      <div class="topbar-meta">
+        <div class="topbar-stat-strip" id="topbarStats"></div>
+        <span id="dateContext"></span>
+        <button class="theme-toggle" id="themeToggle" onclick="toggleTheme()">浅色</button>
+      </div>
     </header>
     <main class="wrap" id="main"></main>
   </section>
@@ -2338,11 +2570,12 @@ let S = {
     cron: null, manifest: null, manifestCurrent: false, weekly: null, error: ''
   },
   rogueTab: 'gen',
+  logTab: 'main',
   cultivation: {
     loaded: false, loading: false, data: null, error: '', notice: '',
     draft: null, settingsDraft: null, settingsDirty: false,
     saving: false, settingsSaving: false, runPending: false, fetchSeq: 0,
-    operatorQuery: '', operatorOpen: false
+    operatorQuery: '', operatorOpen: false, activeTab: 'goals'
   },
   runtimeSettings: null,
   rtSyncTasks: true,
@@ -2367,18 +2600,18 @@ function clientLabel(ct) { return CLIENT_LABELS[ct] || ct || '官服'; }
 
 // ═══ Constants ═══
 const TASK_TYPES = [
-  {type:'StartUp', name:'开始唤醒', icon:'🌅'},
-  {type:'Recruit', name:'自动公招', icon:'📋'},
-  {type:'Infrast', name:'基建换班', icon:'🏗️'},
-  {type:'Fight', name:'理智作战', icon:'⚔️'},
-  {type:'Mall', name:'信用收支', icon:'🛒'},
-  {type:'Award', name:'领取奖励', icon:'🎁'},
-  {type:'CloseDown', name:'关闭游戏', icon:'🔌'},
-  {type:'Roguelike', name:'自动肉鸽', icon:'🎲'},
-  {type:'Reclamation', name:'生息演算', icon:'🌿'},
-  {type:'Copilot', name:'自动抄作业', icon:'📄'},
-  {type:'SSSCopilot', name:'自动保全', icon:'🛡️'},
-  {type:'ParadoxCopilot', name:'悖论模拟', icon:'🔮'},
+  {type:'StartUp', name:'开始唤醒', icon:'UP'},
+  {type:'Recruit', name:'自动公招', icon:'RC'},
+  {type:'Infrast', name:'基建换班', icon:'BS'},
+  {type:'Fight', name:'理智作战', icon:'FG'},
+  {type:'Mall', name:'信用收支', icon:'ML'},
+  {type:'Award', name:'领取奖励', icon:'AW'},
+  {type:'CloseDown', name:'关闭游戏', icon:'DN'},
+  {type:'Roguelike', name:'自动肉鸽', icon:'RL'},
+  {type:'Reclamation', name:'生息演算', icon:'RA'},
+  {type:'Copilot', name:'自动抄作业', icon:'CP'},
+  {type:'SSSCopilot', name:'自动保全', icon:'SS'},
+  {type:'ParadoxCopilot', name:'悖论模拟', icon:'PX'},
 ];
 
 const FACILITIES = ['Trade','Reception','Mfg','Control','Power','Office','Dorm'];
@@ -2452,6 +2685,84 @@ function formatCalendarDate(date, withYear=false) {
   return new Intl.DateTimeFormat('zh-CN', options).format(date);
 }
 
+function svgIcon(name, cls='icon icon-sm') {
+  const paths = {
+    play: '<polygon points="6 4 20 12 6 20 6 4"/>',
+    stop: '<rect x="6" y="6" width="12" height="12" rx="1.5"/>',
+    check: '<circle cx="12" cy="12" r="9"/><polyline points="8.5 12.5 11 15 15.5 9.5"/>',
+    active: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.2" fill="currentColor" stroke="none"/>',
+    warn: '<path d="M12 3L21 19H3L12 3z"/><line x1="12" y1="9.5" x2="12" y2="13.5"/><circle cx="12" cy="16.5" r="0.8" fill="currentColor" stroke="none"/>',
+    idle: '<circle cx="12" cy="12" r="8"/>',
+    up: '<polyline points="18 15 12 9 6 15"/>',
+    down: '<polyline points="6 9 12 15 18 9"/>',
+    right: '<polyline points="9 6 15 12 9 18"/>',
+    arrow: '<line x1="5" y1="12" x2="19" y2="12"/><polyline points="13 6 19 12 13 18"/>',
+    branch: '<polyline points="9 5 9 15 19 15"/><polyline points="15 11 19 15 15 19"/>',
+    clock: '<circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/>',
+    refresh: '<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>',
+    shield: '<path d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6l7-3z"/><polyline points="9.5 12 11.3 13.8 14.8 10.2"/>',
+  };
+  return `<svg class="${cls}" aria-hidden="true" viewBox="0 0 24 24">${paths[name] || paths.idle}</svg>`;
+}
+
+function formatStartupHealthLabel(sh) {
+  if (!sh || !sh.exists) return '暂无检查记录';
+  const statusMap = {ok: '启动正常', running: '检查中', failed: '启动失败', error: '启动异常'};
+  const reasonMap = {
+    home_ready: '游戏主页就绪',
+    startup_completed: '启动已完成',
+    ok: '启动通过',
+    timeout: '启动超时',
+    sim_dialog: '系统弹窗遮挡',
+    render_stall: '渲染卡死',
+    startup_render_stall: '渲染卡死',
+  };
+  const base = statusMap[sh.status] || String(sh.status || '未知');
+  const reasonKey = String(sh.reason || '').toLowerCase();
+  const detail = reasonMap[reasonKey] || (sh.reason && sh.reason !== sh.status ? String(sh.reason) : '');
+  return detail ? `${base} · ${detail}` : base;
+}
+
+function updateShellChrome() {
+  const st = S.status || {};
+  const sh = st.startup_health || {};
+  const liveDot = document.getElementById('shellLiveDot');
+  if (liveDot) {
+    liveDot.textContent = S.adb ? 'ONLINE' : 'OFFLINE';
+    if (liveDot.classList && typeof liveDot.classList.toggle === 'function') {
+      liveDot.classList.toggle('is-off', !S.adb);
+    }
+  }
+  const telAdb = document.getElementById('telAdb');
+  if (telAdb) telAdb.textContent = S.adb ? 'ONLINE' : 'OFFLINE';
+  const telHealth = document.getElementById('telHealth');
+  if (telHealth) telHealth.textContent = sh.exists ? (sh.status === 'ok' ? 'PASS' : String(sh.status || 'unknown').toUpperCase()) : '暂无';
+  const telTask = document.getElementById('telTask');
+  if (telTask) telTask.textContent = st.active ? (st.task || '运行中') : '空闲';
+  const lockState = document.getElementById('shellLockState');
+  if (lockState) lockState.textContent = st.active ? 'LOCK BUSY' : 'LOCK IDLE';
+  const killBtn = document.getElementById('shellKillBtn');
+  if (killBtn) killBtn.disabled = !st.active;
+  const mobileKillBtn = document.getElementById('mobileKillBtn');
+  if (mobileKillBtn) mobileKillBtn.disabled = !st.active;
+  const statsEl = document.getElementById('topbarStats');
+  if (statsEl) {
+    const cdata = (S.cultivation && S.cultivation.data) || null;
+    const parts = [];
+    if (cdata && cdata.currency && cdata.currency.available) {
+      parts.push(`<span>龙门币<b>${Number(cdata.currency.balance || 0).toLocaleString('zh-CN')}</b></span>`);
+    }
+    if (cdata && cdata.red_ticket && cdata.red_ticket.available) {
+      parts.push(`<span>红票<b>${Number(cdata.red_ticket.balance || 0).toLocaleString('zh-CN')}</b></span>`);
+    }
+    const med = S.medicine && S.medicine.data && S.medicine.data.evidence;
+    if (med && Number.isFinite(Number(med.remaining_count)) && Number(med.remaining_count) > 0) {
+      parts.push(`<span>理智药<b>${Number(med.remaining_count)} 瓶</b></span>`);
+    }
+    statsEl.innerHTML = parts.join('');
+  }
+}
+
 function updateShellContext() {
   const title = PAGE_META[S.page] || 'MAA 控制台';
   const titleElement = document.getElementById('pageTitle');
@@ -2460,6 +2771,7 @@ function updateShellContext() {
   if (dateElement) dateElement.textContent = formatCalendarDate(new Date(), true);
   document.title = `${title} · MAA 控制台`;
   updateThemeLabel();
+  updateShellChrome();
 }
 
 function taskName(type) {
@@ -2468,7 +2780,32 @@ function taskName(type) {
 }
 function taskIcon(type) {
   const t = TASK_TYPES.find(x => x.type === type);
-  return t ? t.icon : '📌';
+  return t ? `<span class="badge mono" style="padding:1px 5px;font-size:10.5px">${esc(t.icon)}</span>` : '';
+}
+
+let cultSummaryPromise = null;
+function loadCultivationSummaryInBackground() {
+  if (cultSummaryPromise) return cultSummaryPromise;
+  cultSummaryPromise = api('cultivation')
+    .then(data => {
+      if (data && data.ok !== false && typeof applyCultivationPayload === 'function') {
+        applyCultivationPayload(data, {preserveDraft: true, keepMessages: true});
+        if (typeof cultivationFingerprint === 'function' && S.cultivation) {
+          S.cultivation.pollFingerprint = cultivationFingerprint(data);
+        }
+        updateShellChrome();
+        if (S.page === 'home') render();
+      }
+    })
+    .catch(() => {})
+    .finally(() => { cultSummaryPromise = null; });
+  return cultSummaryPromise;
+}
+
+function goCultivationTab(tab) {
+  if (!S.cultivation) S.cultivation = {};
+  S.cultivation.activeTab = tab || 'goals';
+  return go('cultivation');
 }
 
 // ═══ API ═══
@@ -2508,7 +2845,7 @@ async function loadAll() {
     api('medicine-plan').catch(error => ({ok:false, error:{code:'load_failed', message:error.message || '读取理智药计划失败'}})),
     api('runtime-settings').catch(() => null)
   ]);
-  if (rtCfg && typeof rtCfg === 'object' && !rtCfg.error) {
+  if (rtCfg && typeof rtCfg === 'object' && !rtCfg.error && rtCfg.client_type) {
     S.runtimeSettings = rtCfg;
   }
   S.dailyTasks = cfg.tasks || [];
@@ -2537,7 +2874,9 @@ async function loadAll() {
   }
   document.getElementById('ver').textContent = S.version;
   if (S.sel >= S.tasks.length) S.sel = S.tasks.length - 1;
+  updateShellChrome();
   loadStageCatalogInBackground();
+  loadCultivationSummaryInBackground();
 }
 
 function visibleStageGroups() {
@@ -2554,7 +2893,7 @@ async function saveTasks() {
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({tasks: S.tasks})
   });
-  if (r.ok) showMsg('ok', '配置已保存 ✓');
+  if (r.ok) showMsg('ok', '配置已保存');
   else showMsg('err', '保存失败: ' + (r.error || ''));
 }
 
@@ -2578,13 +2917,18 @@ async function go(page) {
     if (!S.cultivation.loaded) await loadCultivation();
   } else {
     cultivationStopPolling();
+    if (page === 'home' && typeof cultivationStartCountdownTicker === 'function') {
+      cultivationStartCountdownTicker();
+    }
   }
 }
 
 function showMsg(cls, txt) {
   const d = document.createElement('div');
   d.className = 'msg ' + cls;
-  d.textContent = txt;
+  const iconName = cls === 'ok' ? 'check' : 'warn';
+  d.innerHTML = svgIcon(iconName, 'icon icon-sm') + '<span></span>';
+  d.lastElementChild.textContent = txt;
   const main = document.getElementById('main');
   main.insertBefore(d, main.firstChild);
   setTimeout(() => d.remove(), 3000);
@@ -2593,7 +2937,7 @@ function showMsg(cls, txt) {
 function render() {
   const m = document.getElementById('main');
   switch(S.page) {
-    case 'home': m.innerHTML = renderHome(); break;
+    case 'home': m.innerHTML = renderHome(); if (typeof cultivationTickFastCountdowns === 'function') cultivationTickFastCountdowns(); break;
     case 'tasks': m.innerHTML = renderTasks(); bindTaskEvents(); break;
     case 'weekly': m.innerHTML = renderWeeklyPlan(); bindTaskEvents(); break;
     case 'infrast-plans': m.innerHTML = renderInfrastPlans(); break;
@@ -2683,9 +3027,7 @@ function renderHome() {
   const sh = st.startup_health || {};
   const taskState = st.active ? `${esc(st.task)} · ${esc(st.start_time || '')}` : '任务空闲';
   const healthClass = sh.status === 'ok' ? 'ok' : (sh.status === 'failed' || sh.status === 'error' ? 'err' : (sh.status === 'running' ? 'run' : ''));
-  const healthText = sh.exists
-    ? `${esc(sh.status || 'unknown')}${sh.reason ? ' / ' + esc(sh.reason) : ''}${sh.screen && sh.screen !== 'unknown' ? ' / ' + esc(sh.screen) : ''}`
-    : '暂无';
+  const healthText = esc(formatStartupHealthLabel(sh));
   const wp = S.weeklyPlan || {};
   const selection = wp.selection || {};
   const todayWeekday = wp.current_weekday || currentPlanWeekday();
@@ -2698,38 +3040,467 @@ function renderHome() {
   const runOptions = [`<option value="current">按当前规则</option>`].concat(
     PLAN_WEEKDAYS.map(day => `<option value="${day.v}" ${S.runWeekday===day.v?'selected':''}>${day.n}（仅本次测试）</option>`)
   ).join('');
+
+  const cdata = (S.cultivation && S.cultivation.data) || {};
+  const actPayload = cdata.activity_agent || null;
+  const actEv = actPayload && actPayload.active_event ? actPayload.active_event : null;
+  const actDec = (actPayload && actPayload.decision) || {};
+  const actActive = !!(actPayload && actPayload.settings && actPayload.settings.enabled && actEv && !actEv.shop_budget_met && actDec.selected_stage);
+  const primaryStage = actActive ? actDec.selected_stage : stageDisplayLabel(todaySummary.stage);
+  const actCand = actActive && Array.isArray(actEv.candidates)
+    ? actEv.candidates.find(c => c.stage === actDec.selected_stage) : null;
+  const primaryDrop = actActive
+    ? (actCand ? `${actCand.item_name} · 净库存 ${Number(actCand.net_stock || 0)}` : (actEv.name || ''))
+    : (todaySummary.drop || '');
+
+  const goals = Array.isArray(cdata.goals) ? cdata.goals : [];
+  const activeGoals = goals.filter(g => g && !g.completed && g.enabled !== false);
+  const planGoals = (cdata.plan && Array.isArray(cdata.plan.goals)) ? cdata.plan.goals : [];
+  const itemCatalog = (cdata.catalog && cdata.catalog.items) || {};
+  const mastery = (cdata.mastery && Array.isArray(cdata.mastery.plans)) ? cdata.mastery : {enabled:false, plans:[]};
+  const activeMastery = mastery.plans.filter(p => p && !p.completed && p.enabled !== false);
+  const opSnapStatus = (cdata.snapshot_status && cdata.snapshot_status.operators) || {};
+  const freshOpElites = {};
+  if (opSnapStatus.available && !opSnapStatus.stale && cdata.operator_snapshot && Array.isArray(cdata.operator_snapshot.own_opers)) {
+    cdata.operator_snapshot.own_opers.forEach(op => {
+      if (op && op.id && typeof op.elite === 'number') freshOpElites[op.id] = op.elite;
+    });
+  }
+  const masteryWaitingElite = p => (
+    p && p.operator_id && Object.prototype.hasOwnProperty.call(freshOpElites, p.operator_id) && freshOpElites[p.operator_id] < 2
+  );
+  const trainingPlan = activeMastery.find(p => p.status === 'training' || Number(p.training_skill) > 0)
+    || activeMastery.find(p => !masteryWaitingElite(p))
+    || activeMastery[0]
+    || null;
+  const fastSched = (mastery && mastery.fast_schedule && typeof mastery.fast_schedule === 'object')
+    ? mastery.fast_schedule
+    : null;
+  const fastActive = !!(fastSched && fastSched.enabled && mastery.enabled);
+  const fastStatus = fastSched ? String(fastSched.status || 'disabled') : 'disabled';
+  const fastWakeIso = fastSched
+    ? String((fastStatus === 'lock_deferred' ? (fastSched.deferred_until || fastSched.next_wake_at) : fastSched.next_wake_at) || '')
+    : '';
+  const fastWakeHHMM = (fastWakeIso && typeof cultivationFormatTimeHHMM === 'function')
+    ? cultivationFormatTimeHHMM(fastWakeIso)
+    : '';
+  const fastWakeShort = (fastWakeIso && typeof cultivationFormatTimeShort === 'function')
+    ? cultivationFormatTimeShort(fastWakeIso)
+    : fastWakeHHMM;
+  const fastCoalesceHHMM = (fastSched && fastSched.coalesced_into_at && typeof cultivationFormatTimeHHMM === 'function')
+    ? cultivationFormatTimeHHMM(fastSched.coalesced_into_at)
+    : '';
+  const fastSourceText = fastSched
+    ? (fastSched.time_source === 'ocr' ? '实测倒计时' : (fastSched.time_source === 'formula' ? '公式估算' : ''))
+    : '';
+  const fastWakesStr = fastSched
+    ? `${Number(fastSched.wakes_24h || 0)}/${Number(fastSched.max_wakes_24h || 4)}`
+    : '';
+  const fastOpLabel = (fastSched && fastSched.operator_name)
+    || (trainingPlan && (trainingPlan.operator_name || trainingPlan.operator_id))
+    || '';
+  const cSettings = cdata.settings || {};
+  const medModeLabel = cSettings.medicine_mode === 'cultivation_all' ? '速刷培养（允许吃药）'
+    : (cSettings.medicine_mode === 'strict_none' ? '严格禁药（纯自然理智）' : '仅临期清药');
+
+  let budgetPane = '';
+  if (actEv) {
+    const spent = Number(actEv.spent_sanity) || 0;
+    const target = Math.max(1, Number(actEv.target_sanity) || 4000);
+    const pct = Math.max(spent > 0 ? 2 : 0, Math.min(100, Math.round((spent / target) * 100)));
+    const cp = actEv.clear_progress || {cleared_count:0, total_count:0, stages:[]};
+    const pips = (cp.stages || []).map(s => {
+      const cls = s.cleared ? 'is-done' : (s.blocked ? 'is-lack' : 'is-next');
+      return `<span class="pip ${cls}">${esc(s.code)}</span>`;
+    }).join('');
+    budgetPane = `<div class="seam-cell">
+      <div class="meter-head"><span>搬店理智预算 · ${esc(actEv.name || '')}</span><strong>${spent.toLocaleString('zh-CN')} / ${target.toLocaleString('zh-CN')} (${(spent/target*100).toFixed(1)}%)</strong></div>
+      <div class="meter-track"><div class="meter-fill" style="width:${pct}%"></div></div>
+      <div class="pip-strip">${pips || '<span class="cult-note">已全部解锁代理</span>'}</div>
+    </div>`;
+  } else {
+    budgetPane = `<div class="seam-cell">
+      <div class="meter-head"><span>培养与专精概览</span><span class="badge ${cSettings.enabled?'primary':''}">${cSettings.enabled?'培养已启用':'培养未启用'}</span></div>
+      <div style="font-size:14px;font-weight:650;margin-top:4px">${activeGoals.length ? `${activeGoals.length} 个进行中培养目标` : '暂无进行中培养目标'}</div>
+      <div class="hero-sub">${trainingPlan ? `技能专精：${esc(trainingPlan.operator_name || trainingPlan.operator_id)}（${esc(trainingPlan.status_label || '待执行')}）` : '当前无活跃技能专精任务'}</div>
+    </div>`;
+  }
+
+  const routeLine = actActive
+    ? `活动代理 (<span class="mono">${esc(actDec.selected_stage)}</span>) → ${cSettings.enabled ? '干员培养' : '日常配置'} → 周计划兜底`
+    : (cSettings.enabled
+      ? (cSettings.priority_mode === 'activity_first' ? '周计划活动优先 → 干员培养 → 周计划兜底' : `干员培养优先 → ${cSettings.fallback_mode === 'stage' ? '<span class="mono">' + esc(cSettings.fallback_stage || '1-7') + '</span>' : '周计划兜底'}`)
+      : (wp.enabled ? `周计划 (${esc(todayName)}) → <span class="mono">${esc(stageDisplayLabel(todaySummary.stage))}</span>` : '基础日常 daily.toml'));
+
+  const cpStages = actEv && actEv.clear_progress ? actEv.clear_progress : null;
+  const manualStageList = (cpStages && Array.isArray(cpStages.manual_clear_stages)) ? cpStages.manual_clear_stages : [];
+  const deferredStageList = (cpStages && Array.isArray(cpStages.deferred_today_stages)) ? cpStages.deferred_today_stages : [];
+  const neededClearList = Array.isArray(actDec.needed_clear_stages) ? actDec.needed_clear_stages : null;
+  const rawUnclearCount = cpStages ? Math.max(0, Number(cpStages.total_count || 0) - Number(cpStages.cleared_count || 0)) : 0;
+  const isAssumedClear = !!(actEv && ((actEv.is_rerun && !actEv.rerun_needs_clear) || rawUnclearCount === 0));
+  const needClearCount = neededClearList !== null ? neededClearList.length : rawUnclearCount;
+  const nextUncleared = (cpStages && Array.isArray(cpStages.stages))
+    ? cpStages.stages.find(s => s && !s.cleared && !s.blocked) || cpStages.stages.find(s => s && !s.cleared)
+    : null;
+  const firstNeededCode = neededClearList && neededClearList[0]
+    ? (typeof neededClearList[0] === 'object' ? neededClearList[0].code : neededClearList[0])
+    : '';
+  const clearStageLabel = firstNeededCode || (nextUncleared && nextUncleared.code) || actDec.selected_stage || (actEv && actEv.prefix) || '';
+  const clearStepTitle = !actEv
+    ? '活动监测'
+    : (needClearCount > 0
+      ? `首通 ${esc(clearStageLabel)}`
+      : (manualStageList.length > 0
+        ? `待人工 ${esc(manualStageList[0])}`
+        : (deferredStageList.length > 0
+          ? `明日重试 ${esc(deferredStageList[0])}`
+          : (isAssumedClear ? '活动首通完成' : '首通未接管'))));
+  const clearStepIcon = (actActive && needClearCount > 0)
+    ? 'active'
+    : (manualStageList.length > 0 ? 'warn' : (actEv && isAssumedClear ? 'check' : 'idle'));
+  const clearStepTag = !actEv
+    ? 'IDLE'
+    : (needClearCount > 0
+      ? `待通 ${needClearCount}`
+      : (manualStageList.length > 0 ? 'MANUAL' : (deferredStageList.length > 0 ? 'DEFER' : (isAssumedClear ? 'DONE' : 'PAUSED'))));
+  const clearStepCls = (actActive && needClearCount > 0)
+    ? 'is-active'
+    : (manualStageList.length > 0 ? 'is-warn' : (actEv && isAssumedClear ? 'is-done' : ''));
+  const pipeSteps = [
+    {
+      title: '启动与快照',
+      icon: sh.status === 'ok' ? 'check' : (sh.status === 'failed' || sh.status === 'error' ? 'warn' : 'idle'),
+      tag: sh.status === 'ok' ? 'OK' : (sh.exists ? String(sh.status || '--').toUpperCase() : 'READY'),
+      meta: formatStartupHealthLabel(sh),
+      cls: sh.status === 'ok' ? 'is-done' : (sh.status === 'failed' || sh.status === 'error' ? 'is-danger' : ''),
+      action: "go('logs')"
+    },
+    {
+      title: clearStepTitle,
+      icon: clearStepIcon,
+      tag: clearStepTag,
+      meta: actEv ? `${esc(actEv.name)} (${cpStages ? cpStages.cleared_count + '/' + cpStages.total_count : ''})` : '无开放 SideStory',
+      cls: clearStepCls,
+      action: "goCultivationTab('activity')"
+    },
+    {
+      title: actActive ? `连刷 ${esc(actDec.selected_stage)}` : `日常 ${esc(stageDisplayLabel(todaySummary.stage))}`,
+      icon: actActive && needClearCount === 0 ? 'active' : 'idle',
+      tag: actActive ? `${Math.round((Number(actEv.spent_sanity)||0)/Math.max(1,Number(actEv.target_sanity)||4000)*100)}%` : esc(todayName),
+      meta: actActive ? `目标 ${Number(actEv.target_sanity||4000)} 理智搬店` : (todaySummary.drop || '周计划主刷关卡'),
+      cls: actActive && needClearCount === 0 ? 'is-active' : '',
+      action: actActive ? "goCultivationTab('activity')" : "go('weekly')"
+    },
+    {
+      title: '干员培养',
+      icon: activeGoals.length && cSettings.enabled ? 'warn' : 'idle',
+      tag: activeGoals.length ? `${activeGoals.length} 目标` : 'IDLE',
+      meta: activeGoals.length ? esc(activeGoals[0].operator_name || activeGoals[0].operator_id) : '无待刷培养缺口',
+      cls: activeGoals.length && cSettings.enabled ? 'is-warn' : '',
+      action: "goCultivationTab('goals')"
+    },
+    {
+      title: '收尾与专精',
+      icon: (fastActive && (fastStatus === 'circuit_open' || fastStatus === 'lock_deferred'))
+        ? 'warn'
+        : ((trainingPlan || (fastActive && (fastStatus === 'armed' || fastStatus === 'coalesced' || fastStatus === 'running'))) ? 'active' : 'idle'),
+      tag: (fastActive && fastStatus === 'circuit_open')
+        ? 'TRIPPED'
+        : (fastActive && fastStatus === 'armed' && fastWakeHHMM)
+          ? `WAKE ${fastWakeHHMM}`
+          : (fastActive && fastStatus === 'lock_deferred')
+            ? 'DEFER'
+            : (fastActive && fastStatus === 'coalesced')
+              ? (fastCoalesceHHMM ? `合并 ${fastCoalesceHHMM}` : 'MERGED')
+              : (trainingPlan ? 'ACTIVE' : (mastery.enabled ? 'ARMED' : 'OFF')),
+      meta: (fastActive && fastStatus === 'circuit_open')
+        ? '快速专精熔断保护中 · 点击查看'
+        : (fastActive && fastStatus === 'armed' && fastWakeHHMM)
+          ? `${esc(fastOpLabel || '快速专精')} · ${esc(fastSourceText || '待唤醒')}`
+          : (fastActive && fastStatus === 'coalesced')
+            ? `${esc(fastOpLabel || '技能专精')} · 已合并至常规任务`
+            : (fastActive && fastStatus === 'lock_deferred')
+              ? `锁忙顺延 ${esc(fastWakeHHMM || '')} (${Number(fastSched.retry_count || 0)}/${Number(fastSched.max_retries || 3)})`
+              : (trainingPlan ? `${esc(trainingPlan.operator_name || trainingPlan.operator_id)} · ${esc(trainingPlan.status_label || '排队中')}` : '双扫 Depot / OperBox'),
+      cls: (fastActive && fastStatus === 'circuit_open')
+        ? 'is-danger'
+        : (fastActive && fastStatus === 'lock_deferred')
+          ? 'is-warn'
+          : ((trainingPlan || (fastActive && (fastStatus === 'armed' || fastStatus === 'coalesced' || fastStatus === 'running'))) ? 'is-synth' : ''),
+      action: "goCultivationTab('mastery')"
+    }
+  ];
+
+  // Build lower-left scheduled runs + managed base shifts list
+  const schedSlots = (S.infrastSchedule && S.infrastSchedule.manifestCurrent && S.infrastSchedule.days && S.infrastSchedule.days[todayWeekday])
+    ? S.infrastSchedule.days[todayWeekday] : [];
   const activeClient = st.client_type || (S.runtimeSettings && S.runtimeSettings.client_type) || 'Official';
   const hostDiag = (S.runtimeSettings && S.runtimeSettings.host_diag) || {};
-  let h = `<section class="card"><div class="eyebrow">今天 · ${esc(clientLabel(activeClient))}</div><div class="hero-stage">今天刷 ${esc(stageDisplayLabel(todaySummary.stage))}</div>
-    <div class="hero-sub">${esc(weeklyMode)}${annihilationNote}${todaySummary.drop?' · '+esc(todaySummary.drop):''}</div>
-    <div class="hero-actions"><button class="btn btn-p" onclick="doRun(S.runWeekday)" ${st.active?'disabled':''}>运行今日日常</button><button class="btn btn-s" onclick="go('weekly')">编辑今日计划</button>
-    <button class="btn btn-s" onclick="toggleSkipNextDaily()">${skip.active?'已跳过下次日常 · 撤销':'跳过下次日常'}</button>
-    <label class="manual-weekday"><select aria-label="运行配置" onchange="S.runWeekday=this.value">${runOptions}</select></label></div></section>`;
+  const vcHome = S.visualCron || {};
+  const hasCustomVisualDaily = !!(vcHome.loaded && !vcHome.infrast_managed && vcHome.daily_enabled && Array.isArray(vcHome.daily_times) && vcHome.daily_times.length);
+  const dailyRuns = hasCustomVisualDaily
+    ? vcHome.daily_times.map((t, idx) => ({
+        time: t,
+        order: 0,
+        title: `定时日常 · ${primaryStage}`,
+        sub: idx === 0
+          ? `${medModeLabel} · ${cSettings.enabled ? '培养/活动优先调度' : '按周计划执行'}`
+          : `${cSettings.auto_elite ? '含自动精英化与专精巡检' : '标准收尾与仓库刷新'}`,
+        badge: (skip.active && idx === 0) ? 'SKIPPED' : 'DAILY',
+        badgeCls: (skip.active && idx === 0) ? 'warn' : 'ok',
+        action: "go('cron')"
+      }))
+    : [
+        {time: '02:00', order: 0, title: `定时日常 · ${primaryStage}`, sub: `${medModeLabel} · 含临期清药窗口`, badge: skip.active ? 'SKIPPED' : 'DAILY', badgeCls: skip.active ? 'warn' : 'ok', action: "go('cron')"},
+        {time: '10:00', order: 0, title: `定时日常 · ${primaryStage}`, sub: `${cSettings.enabled ? '培养/活动优先调度' : '按周计划执行'} · 收尾双扫`, badge: 'DAILY', badgeCls: 'ok', action: "go('cron')"},
+        {time: '16:00', order: 0, title: `定时日常 · ${primaryStage}`, sub: `${cSettings.auto_elite ? '含自动精英化与专精巡检' : '标准收尾与仓库刷新'}`, badge: 'DAILY', badgeCls: 'ok', action: "go('cron')"},
+      ];
+  if (shift.next) {
+    dailyRuns.push({
+      time: shift.next.time,
+      order: 1,
+      title: `独立基建换班 · ${shift.next.name}`,
+      sub: `${schedSlots.length ? schedSlots.length + ' 班受管排班' : '独立基建接管'} · 当前 ${shift.current ? shift.current.name : '—'}`,
+      badge: 'MANAGED',
+      badgeCls: 'primary',
+      action: "go('infrast-plans')"
+    });
+  }
+  if (fastActive && (fastStatus === 'armed' || fastStatus === 'lock_deferred') && fastWakeHHMM) {
+    const fastSkillTxt = Number(fastSched.skill_index) > 0
+      ? ` ${Number(fastSched.skill_index)}技能${Number(fastSched.target_level) > 0 ? '专' + Number(fastSched.target_level) : ''}`
+      : '';
+    const fastDateNote = (fastWakeShort && fastWakeShort !== fastWakeHHMM) ? ` · ${fastWakeShort}` : '';
+    dailyRuns.push({
+      time: fastWakeHHMM,
+      order: 2,
+      title: `快速专精自动续训 · ${fastOpLabel || '技能专精'}${fastSkillTxt}`,
+      sub: `${fastStatus === 'lock_deferred' ? `锁忙顺延（${Number(fastSched.retry_count || 0)}/${Number(fastSched.max_retries || 3)}）` : (fastSourceText || '独立调度')} · 24h ${fastWakesStr}${fastDateNote}`,
+      badge: fastStatus === 'lock_deferred' ? 'DEFER' : 'MASTERY',
+      badgeCls: fastStatus === 'lock_deferred' ? 'warn' : 'synth',
+      action: "goCultivationTab('mastery')"
+    });
+  } else if (fastActive && fastStatus === 'coalesced' && fastCoalesceHHMM) {
+    const matchedRun = dailyRuns.find(r => r && r.time === fastCoalesceHHMM);
+    if (matchedRun) {
+      matchedRun.sub += ` · 已合并快速专精（${fastOpLabel || '技能专精'}）`;
+    }
+  }
+  const timeToMins = t => {
+    const m = String(t || '').match(/(\d{1,2}):(\d{2})/);
+    return m ? (Number(m[1]) * 60 + Number(m[2])) : 9999;
+  };
+  dailyRuns.sort((a, b) => (timeToMins(a.time) - timeToMins(b.time)) || (a.order - b.order));
+  const scheduleRowsHtml = dailyRuns.map(item => `<button type="button" class="data-row data-row-btn" onclick="${item.action}">
+    <span class="mono row-key">${esc(item.time)}</span>
+    <div class="row-body"><div class="row-title">${esc(item.title)}</div><div class="row-sub">${esc(item.sub)}</div></div>
+    <span class="badge ${item.badgeCls}">${esc(item.badge)}</span>
+  </button>`).join('');
+
+  // Build lower-right cultivation / mastery / stock diagnostic rows
+  const diagRows = [];
+  if (activeGoals.length) {
+    const topGoal = activeGoals[0];
+    const topPlan = planGoals.find(pg => pg && pg.id === topGoal.id) || null;
+    const missEntries = topPlan && topPlan.missing ? Object.entries(topPlan.missing).filter(([,v]) => Number(v) > 0) : [];
+    const missText = missEntries.length
+      ? '缺 ' + missEntries.slice(0, 2).map(([id, cnt]) => `${(itemCatalog[id] && itemCatalog[id].name) || id} ×${cnt}`).join('、')
+      : (topPlan && topPlan.status === 'ready' ? '材料已齐，可自动晋升' : '待复核材料缺口');
+    const goalBadge = topPlan && topPlan.status === 'ready' ? 'READY' : (missEntries.length ? 'DEFICIT' : 'ACTIVE');
+    const goalCls = topPlan && topPlan.status === 'ready' ? 'ok' : (missEntries.length ? 'err' : 'warn');
+    diagRows.push({
+      key: 'ELITE', keyCls: goalCls === 'ok' ? 'txt-ok' : 'txt-lack',
+      title: `${topGoal.operator_name || topGoal.operator_id} · 精${topGoal.current_elite} ${topGoal.current_level}级 → 精${topGoal.target_elite} ${topGoal.target_level}级`,
+      sub: `${missText}${activeGoals.length > 1 ? ` · 队列共 ${activeGoals.length} 名目标` : ''}`,
+      badge: goalBadge, badgeCls: goalCls, action: "goCultivationTab('goals')"
+    });
+  } else {
+    diagRows.push({
+      key: 'ELITE', keyCls: 'muted',
+      title: '干员培养队列空闲',
+      sub: cSettings.enabled ? '培养总开关已开启，暂无待刷缺口' : '培养刷取总开关未启用',
+      badge: 'IDLE', badgeCls: '', action: "goCultivationTab('goals')"
+    });
+  }
+  if (trainingPlan) {
+    const tSkills = Array.isArray(trainingPlan.skill_mastery) ? trainingPlan.skill_mastery : [0, 0, 0];
+    const cSkills = Array.isArray(trainingPlan.current_mastery) ? trainingPlan.current_mastery : [0, 0, 0];
+    const sParts = [];
+    for (let i = 0; i < 3; i += 1) {
+      if (Number(tSkills[i]) > 0) sParts.push(`${i+1}技能 专${Number(cSkills[i])||0}/${Number(tSkills[i])}`);
+    }
+    const isWaitE2 = masteryWaitingElite(trainingPlan);
+    const waitE2Num = isWaitE2 ? freshOpElites[trainingPlan.operator_id] : null;
+    const queueTail = activeMastery.length > 1 ? ` · 队列共 ${activeMastery.length} 项` : '';
+    const baseSub = `${isWaitE2 ? `等待精二（当前精${waitE2Num} · 自动跳过不空跑）` : (trainingPlan.status_label || '排队中')}${queueTail}`;
+    let skillSubHtml = esc(baseSub);
+    let skillBadge = isWaitE2 ? 'WAIT E2' : (trainingPlan.status === 'training' || Number(trainingPlan.training_skill) > 0 ? 'TRAINING' : 'QUEUED');
+    let skillBadgeCls = 'synth';
+    let skillKeyCls = 'txt-craft';
+    if (fastActive && !isWaitE2) {
+      if (fastStatus === 'armed' && fastWakeIso) {
+        const cdText = typeof cultivationFormatCountdown === 'function' ? cultivationFormatCountdown(fastWakeIso, 'wake') : '';
+        skillSubHtml = `待唤醒 <span class="mono">${esc(fastWakeShort || fastWakeHHMM)}</span>` +
+          (fastSourceText ? ` · ${esc(fastSourceText)}` : '') +
+          (cdText ? ` · <span class="mono" data-fast-countdown="wake" data-target-iso="${esc(fastWakeIso)}">${esc(cdText)}</span>` : '') +
+          esc(queueTail);
+        skillBadge = fastWakeHHMM ? `WAKE ${fastWakeHHMM}` : 'ARMED';
+        skillBadgeCls = 'synth';
+      } else if (fastStatus === 'coalesced') {
+        const mergedTarget = fastCoalesceHHMM ? `${fastCoalesceHHMM} 常规任务` : (fastSched.coalesced_into_label || '常规任务');
+        skillSubHtml = `已合并至 ${esc(mergedTarget)}${fastSourceText ? ` · ${esc(fastSourceText)}` : ''}${esc(queueTail)}`;
+        skillBadge = 'MERGED';
+        skillBadgeCls = 'ok';
+      } else if (fastStatus === 'lock_deferred') {
+        skillSubHtml = `锁忙顺延 <span class="mono">${esc(fastWakeShort || fastWakeHHMM || '')}</span>（${Number(fastSched.retry_count || 0)}/${Number(fastSched.max_retries || 3)}）${esc(queueTail)}`;
+        skillBadge = 'DEFER';
+        skillBadgeCls = 'warn';
+      } else if (fastStatus === 'circuit_open') {
+        skillSubHtml = `快速专精熔断保护中 · ${esc(trainingPlan.status_label || '顺延至下次常规日常')}${esc(queueTail)}`;
+        skillBadge = 'TRIPPED';
+        skillBadgeCls = 'err';
+        skillKeyCls = 'txt-lack';
+      } else if (fastStatus === 'skipped') {
+        skillSubHtml = `已跳过本次快速唤醒 · ${esc(trainingPlan.status_label || '等待下次常规日常')}${esc(queueTail)}`;
+        skillBadge = 'SKIPPED';
+        skillBadgeCls = 'warn';
+      } else if (fastStatus === 'running') {
+        skillSubHtml = `快速专精唤醒执行中${esc(queueTail)}`;
+        skillBadge = 'RUNNING';
+        skillBadgeCls = 'primary';
+      }
+    } else if (fastSched && fastSched.enabled && !mastery.enabled) {
+      skillSubHtml += ' · 快速续训需先开启自动专精总开关';
+    }
+    diagRows.push({
+      key: 'SKILL', keyCls: skillKeyCls,
+      title: `${trainingPlan.operator_name || trainingPlan.operator_id} · ${sParts.join(' · ') || '技能专精'}`,
+      subHtml: skillSubHtml,
+      badge: skillBadge, badgeCls: skillBadgeCls, action: "goCultivationTab('mastery')"
+    });
+  } else if (fastActive && fastStatus === 'circuit_open') {
+    diagRows.push({
+      key: 'SKILL', keyCls: 'txt-lack',
+      title: '快速专精熔断保护中',
+      sub: fastSched.reason || '已触发保护，顺延至下次常规日常恢复',
+      badge: 'TRIPPED', badgeCls: 'err', action: "goCultivationTab('mastery')"
+    });
+  } else {
+    diagRows.push({
+      key: 'SKILL', keyCls: 'muted',
+      title: '技能专精队列空闲',
+      sub: mastery.enabled
+        ? (fastActive ? '自动专精与快速续训已开启，暂无排队计划' : '自动专精已开启，暂无排队计划')
+        : '独立技能专精未启用',
+      badge: 'IDLE', badgeCls: '', action: "goCultivationTab('mastery')"
+    });
+  }
+  if (actEv && Array.isArray(actEv.candidates) && actEv.candidates.length) {
+    const rankStr = actEv.candidates.slice(0, 3).map(c => `${c.stage} ${c.item_name} ${Number(c.net_stock||0)}`).join(' · ');
+    diagRows.push({
+      key: 'STOCK', keyCls: 'txt-warn',
+      title: `当期蓝材料净库存排行（${actEv.name}）`,
+      sub: rankStr,
+      badge: actDec.selected_stage ? `${actDec.selected_stage} MIN` : 'EVENT',
+      badgeCls: 'warn', action: "goCultivationTab('activity')"
+    });
+  }
+  const diagRowsHtml = diagRows.map(item => `<button type="button" class="data-row data-row-btn" onclick="${item.action}">
+    <span class="mono row-key ${item.keyCls}">${esc(item.key)}</span>
+    <div class="row-body"><div class="row-title">${esc(item.title)}</div><div class="row-sub">${item.subHtml != null ? item.subHtml : esc(item.sub)}</div></div>
+    <span class="badge ${item.badgeCls}">${esc(item.badge)}</span>
+  </button>`).join('');
+
+  let h = '';
   if (hostDiag.lockscreen_secure) {
-    h += `<div class="info-box" style="border-color:var(--yl)"><span>⚠ 锁屏解锁提醒</span><strong>检测到密码/图案锁屏</strong><div class="infrast-plan-meta">${esc(hostDiag.lockscreen_hint || '息屏后定时任务无法自动越过安全锁屏，建议将系统锁屏改为“无”或“滑动”。')} <a href="#" onclick="go('conn');return false" style="color:var(--ac)">查看设置</a></div></div>`;
+    h += `<div class="control-strip" style="background:var(--warn-soft);border-bottom-color:var(--warn-line)">
+      <div class="control-group"><span class="badge warn">锁屏解锁提醒</span><strong>检测到密码/图案锁屏</strong><span class="cult-note">${esc(hostDiag.lockscreen_hint || '息屏后定时任务无法自动越过安全锁屏，建议将系统锁屏改为“无”或“滑动”。')}</span></div>
+      <button type="button" class="btn btn-sm btn-warn" onclick="go('conn')">查看设置</button>
+    </div>`;
   }
   if (skip.active) {
     const target = skip.scheduled_for ? new Date(skip.scheduled_for).toLocaleString('zh-CN', {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}) : '下一次定时';
-    h += `<div class="info-box"><span>一次性跳过已启用</span><strong>${esc(target)}</strong><div class="infrast-plan-meta">只跳过该次定时日常；资源更新和手动运行不受影响。</div></div>`;
+    h += `<div class="control-strip" style="background:var(--warn-soft);border-bottom-color:var(--warn-line)">
+      <div class="control-group"><span class="badge warn">已跳过下次日常</span><strong>${esc(target)}</strong><span class="cult-note">只跳过该次定时日常；资源更新和手动运行不受影响。</span></div>
+      <button type="button" class="btn btn-sm btn-warn" onclick="toggleSkipNextDaily()">撤销</button>
+    </div>`;
   }
-  h += `<section class="card"><h2>本周计划</h2>${renderWeekStrip({preferConfigured:!!wp.enabled})}</section>`;
-  h += `<div class="dashboard-grid"><section class="card"><h2>基建班次</h2><div class="shift-summary">
-    <div class="shift-block"><div class="shift-label">当前班次</div><div class="shift-name">${esc(shift.current ? shift.current.name : (shift.active?'暂无班次':'未启用'))}</div><div class="shift-time">${shift.current?esc(shift.current.time):'使用基础任务配置中的 Infrast'}</div></div>
-    <div class="shift-block"><div class="shift-label">下一班</div><div class="shift-name">${esc(shift.next ? shift.next.name : '—')}</div><div class="shift-time">${shift.next?esc(shift.next.time):'独立排班未接管'}</div></div>
-  </div>${shift.active?'<div class="hero-actions"><button class="btn btn-s" onclick="go(\'infrast-plans\')">查看周基建排班</button></div>':''}</section>
-  <section class="card"><h2>运行状态</h2><div class="status-row"><div class="status-item"><strong>${S.adb?'设备在线':'设备离线'}</strong><span>ADB 连接</span></div><div class="status-item"><strong>${taskState}</strong><span>当前任务</span></div><div class="status-item"><strong class="${healthClass}">${healthText}</strong><span>启动检查</span></div></div></section></div>`;
-  h += `<details class="advanced-panel"><summary>维护操作</summary><div class="advanced-body card"><div class="btn-row">
-    <button class="btn btn-s" onclick="doStartupHealth()" ${st.active?'disabled':''}>启动健康检查</button>
-    <button class="btn btn-s" onclick="doUpdate()" ${st.active?'disabled':''}>更新 MAA</button>
-    <button class="btn btn-s" onclick="doApkUpdate()" ${st.active?'disabled':''}>检查/更新明日方舟</button>
-    <button class="btn btn-s" onclick="doGame('start')" ${st.active?'disabled':''}>启动游戏</button>
-    <button class="btn btn-s" onclick="doGame('stop')" ${st.active?'disabled':''}>关闭游戏</button>
-    <button class="btn btn-s" onclick="doKill()" ${!st.active?'disabled':''} style="color:var(--rd);border-color:var(--rd)">停止任务</button>
-  </div></div></details>`;
   if (st.active) {
-    h += `<div class="card"><h2>运行输出</h2><div class="logbox" id="liveout"></div></div>`;
+    h += `<div class="card"><h2>运行输出 <span class="badge run">${esc(st.task || '运行中')}</span></h2><div class="logbox" id="liveout"></div></div>`;
     setTimeout(pollOutput, 500);
   }
+
+  h += `<section class="seam-row seam-3">
+    <div class="seam-cell">
+      <div class="hero-stage-line">
+        <div class="hero-stage">今天刷 <span class="mono">${esc(primaryStage)}</span></div>
+        ${primaryDrop ? `<span class="hero-stage-drop">${esc(primaryDrop)}</span>` : ''}
+        <span class="badge">${esc(clientLabel(activeClient))}</span>
+        ${actActive ? '<span class="badge primary">活动代理接管</span>' : ''}
+      </div>
+      <div class="hero-sub">${esc(weeklyMode)}${annihilationNote}${!actActive && todaySummary.drop ? ' · ' + esc(todaySummary.drop) : ''}</div>
+      <div class="hero-actions">
+        <button type="button" class="btn btn-p" onclick="doRun(S.runWeekday)" ${st.active?'disabled':''}>${svgIcon('play','icon icon-xs')}运行今日日常</button>
+        <button type="button" class="btn btn-s" onclick="go('weekly')">编辑今日计划</button>
+        <button type="button" class="btn btn-s" onclick="toggleSkipNextDaily()">${skip.active?'已跳过下次日常 · 撤销':'跳过下次日常'}</button>
+        <label class="manual-weekday"><select aria-label="运行配置" onchange="S.runWeekday=this.value">${runOptions}</select></label>
+      </div>
+    </div>
+    ${budgetPane}
+    <div class="seam-cell">
+      <div class="meter-head"><span>当前调度路由</span><span class="badge ${cSettings.enabled || actActive ? 'ok' : ''}">${cSettings.enabled || actActive ? '自动化接管中' : '标准日常'}</span></div>
+      <div style="font-size:12.5px;font-weight:650;margin-top:4px;line-height:1.45">${routeLine}</div>
+      <div class="hero-sub">理智药策略：${esc(medModeLabel)}</div>
+      <div class="hero-quick-actions">
+        <button type="button" class="btn btn-sm btn-s" onclick="goCultivationTab('activity')">活动代理</button>
+        <button type="button" class="btn btn-sm btn-s" onclick="goCultivationTab('goals')">干员培养</button>
+        <button type="button" class="btn btn-sm btn-s" onclick="goCultivationTab('mastery')">技能专精</button>
+      </div>
+    </div>
+  </section>`;
+
+  h += `<section class="pipeline-band">
+    <div class="pipeline-head">
+      <span><strong>自动化执行流水线</strong> · 点击节点直达对应模块</span>
+      <span class="mono">${esc(todayName)} · 04:00 游戏日</span>
+    </div>
+    <div class="pipeline-steps">${pipeSteps.map(step => `<button type="button" class="pipe-step ${step.cls}" onclick="${step.action}">
+      <div class="pipe-step-top"><span class="pipe-step-label">${svgIcon(step.icon,'icon icon-xs')}<span>${step.title}</span></span><span class="mono pipe-step-tag">${step.tag}</span></div>
+      <div class="pipe-step-meta">${step.meta}</div>
+    </button>`).join('')}</div>
+  </section>`;
+
+  h += `<section class="card" style="padding:0"><div class="seam-pane-head"><h2>本周计划</h2><span class="sub">北京时间 04:00 换日 · 预览下一次游戏日</span></div>${renderWeekStrip({preferConfigured:!!wp.enabled})}</section>`;
+
+  h += `<div class="dashboard-grid">
+    <section class="card" style="padding:0">
+      <div class="seam-pane-head"><h2>今日调度与基建班次</h2>${shift.active ? '<span class="badge ok">独立排班已接管</span>' : '<span class="badge">基础任务配置</span>'}</div>
+      <div class="shift-summary shift-summary-flush">
+        <div class="shift-block"><div class="shift-label">当前班次</div><div class="shift-name">${esc(shift.current ? shift.current.name : (shift.active?'暂无班次':'未启用'))}</div><div class="shift-time">${shift.current?esc(shift.current.time):'使用基础任务配置中的 Infrast'}</div></div>
+        <div class="shift-block"><div class="shift-label">下一班</div><div class="shift-name">${esc(shift.next ? shift.next.name : '—')}</div><div class="shift-time">${shift.next?esc(shift.next.time):'独立排班未接管'}</div></div>
+      </div>
+      <div class="data-list">${scheduleRowsHtml}</div>
+      ${shift.active?'<div class="pane-foot"><button type="button" class="btn btn-sm btn-s" onclick="go(\'infrast-plans\')">查看周基建排班</button></div>':''}
+    </section>
+    <section class="card" style="padding:0">
+      <div class="seam-pane-head"><h2>培养进度与运行状态</h2><span class="sub mono">${S.adb?'ADB ONLINE':'ADB OFFLINE'}</span></div>
+      <div class="status-row status-row-flush">
+        <div class="status-item"><strong class="${S.adb?'ok':'err'}">${S.adb?'设备在线':'设备离线'}</strong><span>ADB 连接</span></div>
+        <div class="status-item"><strong>${taskState}</strong><span>当前任务</span></div>
+        <div class="status-item"><strong class="${healthClass}">${healthText}</strong><span>启动检查</span></div>
+      </div>
+      <div class="data-list">${diagRowsHtml}</div>
+    </section>
+  </div>`;
+
+  h += `<details class="advanced-panel"><summary>维护操作</summary><div class="advanced-body card"><div class="btn-row" style="margin-top:0">
+    <button type="button" class="btn btn-s" onclick="doStartupHealth()" ${st.active?'disabled':''}>启动健康检查</button>
+    <button type="button" class="btn btn-s" onclick="doUpdate()" ${st.active?'disabled':''}>更新 MAA</button>
+    <button type="button" class="btn btn-s" onclick="doApkUpdate()" ${st.active?'disabled':''}>检查/更新明日方舟</button>
+    <button type="button" class="btn btn-s" onclick="doGame('start')" ${st.active?'disabled':''}>启动游戏</button>
+    <button type="button" class="btn btn-s" onclick="doGame('stop')" ${st.active?'disabled':''}>关闭游戏</button>
+    <button type="button" class="btn btn-danger" onclick="doKill()" ${!st.active?'disabled':''}>${svgIcon('stop','icon icon-xs')}停止任务</button>
+  </div></div></details>`;
   return h;
 }
 
@@ -2786,7 +3557,7 @@ async function openClientStoreUI() {
     body:'{}'
   });
   if (r && r.ok) {
-    showMsg('ok', '已在手机端请求拉起对应商店详情页 ✓');
+    showMsg('ok', '已在手机端请求拉起对应商店详情页');
   } else {
     showMsg('err', '打开商店页失败: ' + ((r && r.error) || '请检查 ADB 连接'));
   }
@@ -2797,13 +3568,13 @@ async function doStartupHealth() {
 }
 async function doGame(act) {
   const r = await api('game', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:act})});
-  if (r.ok) showMsg('ok', (act==='start'?'游戏启动成功':'游戏已关闭') + ' ✓');
+  if (r.ok) showMsg('ok', (act==='start'?'游戏启动成功':'游戏已关闭'));
   else showMsg('err', '操作失败: ' + (r.error || ''));
 }
 async function doKill() {
   if (!confirm('确认强制停止当前运行中的 MAA 挂机任务吗？')) return;
   const r = await api('kill', {method:'POST'});
-  if (r.ok) showMsg('ok', '任务已终止 ✓');
+  if (r.ok) showMsg('ok', '任务已终止');
   else showMsg('err', '终止失败');
   await loadAll(); go('home');
 }
@@ -2823,7 +3594,7 @@ async function toggleSkipNextDaily() {
   }
   await loadAll();
   render();
-  showMsg('ok', current.active ? '已撤销，下次日常将正常运行 ✓' : '已设置：跳过下一次定时日常 ✓');
+  showMsg('ok', current.active ? '已撤销，下次日常将正常运行' : '已设置：跳过下一次定时日常');
 }
 async function pollOutput() {
   if (S.page !== 'home') return;
@@ -3165,8 +3936,7 @@ function validManifestScheduleDays(days, planCount) {
   });
 }
 
-function initializeScheduleDays(payload) {
-  const state = S.infrastSchedule;
+function initializeScheduleDays(payload, state=S.infrastSchedule) {
   const manifest = payload.manifest;
   const sourceSlots = (payload.analysis && payload.analysis.slots) || [];
   if (payload.analysis && payload.analysis.cross_day_cycle) {
@@ -3254,7 +4024,7 @@ function applyInfrastSchedulePayload(state, payload) {
   state.cron = payload.cron;
   state.inferenceConfirmed = !(payload.analysis && payload.analysis.requires_confirmation);
   state.unsafeDailyBlocked = !!(payload.cron && payload.cron.unsafe_daily && payload.cron.unsafe_daily.blocked);
-  initializeScheduleDays(payload);
+  initializeScheduleDays(payload, state);
   if (!(payload.analysis && payload.analysis.cross_day_cycle)) {
     state.mode = state.manifestCurrent && payload.manifest.mode === 'replace' ? 'replace' : 'preserve';
     state.anchorTime = '02:00';
@@ -3626,16 +4396,20 @@ function renderInfrastTimeline() {
     .sort((left,right) => timeToMinutes(left.time) - timeToMinutes(right.time));
   if (!slots.length) return '<div class="isched-empty">当天没有可显示的班次</div>';
   const selectedPlanIndex = state.selectedCell && state.selectedCell.planIndex;
-  const markers = slots.map(slot => {
-    const left = Math.max(0, Math.min(100, timeToMinutes(slot.time) / 1440 * 100));
-    return `<button type="button" class="timeline-marker" style="left:${left}%" onclick="selectInfrastScheduleSlot('${weekday}',${Number(slot.plan_index)})" aria-label="${esc(slot.time+' '+slot.name)}"><span>${esc(slot.time)}<small>${esc(slot.name)}</small></span></button>`;
-  }).join('');
   let selectedIndex = slots.findIndex(slot => slot.plan_index === selectedPlanIndex);
   if (selectedIndex < 0) selectedIndex = 0;
+  const segments = slots.map((slot, idx) => {
+    const startMin = timeToMinutes(slot.time);
+    const nextSlot = slots[(idx + 1) % slots.length];
+    const endMin = idx + 1 < slots.length ? timeToMinutes(nextSlot.time) : 1440 + timeToMinutes(slots[0].time);
+    const dur = Math.max(90, endMin - startMin);
+    const isSel = idx === selectedIndex ? ' is-selected' : '';
+    return `<button type="button" class="shift-seg${isSel}" style="flex:${dur}" onclick="selectInfrastScheduleSlot('${weekday}',${Number(slot.plan_index)})" aria-label="${esc(slot.time+' '+slot.name)}"><strong>${esc(slot.name)}</strong><small>${esc(slot.time)} – ${esc(nextSlot.time)}</small></button>`;
+  }).join('');
   const current = slots[selectedIndex];
   const next = slots[(selectedIndex + 1) % slots.length];
   return `<div class="isched-timeline"><div class="timeline-scale"><span>00:00</span><span>04:00</span><span>08:00</span><span>12:00</span><span>16:00</span><span>20:00</span><span>24:00</span></div>
-    <div class="timeline-track"><div class="timeline-line"></div>${markers}</div>
+    <div class="shift-bar-24">${segments}</div>
     <div class="shift-summary"><div class="shift-block"><div class="shift-label">当前班次</div><div class="shift-name">${esc(current.name)}</div><div class="shift-time">开始 ${esc(current.time)}</div></div>
     <div class="shift-block"><div class="shift-label">下一班</div><div class="shift-name">${esc(next.time)} ${esc(next.name)}</div><div class="shift-time">${timeToMinutes(next.time)<=timeToMinutes(current.time)?'次日 ':''}${esc(next.time)}</div></div></div></div>`;
 }
@@ -3920,7 +4694,7 @@ async function commitInfrastImport() {
       return;
     }
     input.open = false;
-    showMsg('ok', '排班 JSON 已导入并重新读取 ✓');
+    showMsg('ok', '排班 JSON 已导入并重新读取');
   } catch (_) {
     input.error = '导入请求失败，请检查 WebUI 连接';
   } finally {
@@ -4102,8 +4876,8 @@ function renderInfrastImport() {
   const input = S.infrastImport;
   if (!input.open) return '';
   const sourceButtons = `<div class="btn-row">
-    <button class="btn btn-s" onclick="setInfrastImportSource('file')" style="${input.source==='file'?'border-color:var(--ac);color:var(--ac)':''}" ${input.busy?'disabled':''}>选择文件</button>
-    <button class="btn btn-s" onclick="setInfrastImportSource('paste')" style="${input.source==='paste'?'border-color:var(--ac);color:var(--ac)':''}" ${input.busy?'disabled':''}>粘贴 JSON</button>
+    <button class="btn ${input.source==='file'?'btn-p':'btn-s'}" onclick="setInfrastImportSource('file')" ${input.busy?'disabled':''}>选择文件</button>
+    <button class="btn ${input.source==='paste'?'btn-p':'btn-s'}" onclick="setInfrastImportSource('paste')" ${input.busy?'disabled':''}>粘贴 JSON</button>
     <button class="btn btn-s" onclick="setInfrastImportOpen(false)" ${input.busy?'disabled':''}>关闭</button>
   </div>`;
   let form;
@@ -4115,7 +4889,7 @@ function renderInfrastImport() {
       <div class="fg"><label>JSON 文本</label><textarea style="min-height:180px" spellcheck="false" placeholder="粘贴 custom_infrast JSON" oninput="setInfrastImportContent(this.value)" ${input.busy?'disabled':''}>${esc(input.content)}</textarea></div>`;
   }
   const previewDisabled = infrastImportPreviewDisabled(input) ? 'disabled' : '';
-  let h = `<div class="card"><h2>📥 导入排班 JSON</h2>${sourceButtons}${form}
+  let h = `<div class="card"><h2>导入排班 JSON</h2>${sourceButtons}${form}
     ${input.error ? `<div class="msg err">${esc(input.error)}</div>` : ''}
     <div class="btn-row"><button id="infrast-import-preview" class="btn btn-p" onclick="previewInfrastImport()" ${previewDisabled}>${input.busy?'处理中...':'预览导入'}</button></div></div>`;
   if (input.preview) h += renderInfrastImportPreview();
@@ -4140,7 +4914,7 @@ function renderInfrastImportPreview() {
     confirmation = '<div class="msg err">服务返回了未知预览状态，请重新预览。</div>';
   }
   const details = preview.details || {};
-  return `<div class="card"><h2>🔎 导入预览</h2>
+  return `<div class="card"><h2>导入预览</h2>
     <div class="infrast-plan-meta">文件 ${esc(preview.filename)} · 状态 ${esc(preview.state)} · 大小 ${esc(preview.size)} bytes<br>新 SHA-256 ${esc(preview.sha256)}</div>
     ${confirmation}</div>` + renderInfrastPlanDetails(details, input.previewSelectedPlan || 0);
 }
@@ -4207,7 +4981,7 @@ function renderOperatorBox() {
   const attempt = data.last_attempt || null;
   const comparison = data.comparison || null;
   const running = state.busy || !!(S.status && S.status.active && S.status.task === '干员扫描');
-  let h = `<div class="card"><h2>👥 基建干员检查</h2>
+  let h = `<div class="card"><h2>基建干员检查</h2>
     <div class="help">使用 MAA OperBox 扫描；仅收到最终 <code>done=true</code> 才覆盖快照。扫描失败不会阻止日常或基建任务。</div>
     <div class="btn-row"><button class="btn btn-p" onclick="startOperatorScan()" ${running || (S.status&&S.status.active)?'disabled':''}>${running?'扫描中...':'扫描干员'}</button>
     <button class="btn btn-s" onclick="loadOperatorBox()" ${running?'disabled':''}>刷新结果</button></div>`;
@@ -4247,12 +5021,12 @@ function renderInfrastPlans() {
   if (S.infrastSchedule && S.infrastSchedule.analysis) {
     h += renderInfrastSchedule();
   } else {
-    h += `<div class="page-head"><div><div class="eyebrow">INFRASTRUCTURE</div><h2>周基建排班</h2><p>选择排班文件后，直接查看七天班次、24 小时时间轴和人员配置。</p></div></div>
+    h += `<div class="page-head"><div><h2>周基建排班</h2><p>选择排班文件后，直接查看七天班次、24 小时时间轴和人员配置。</p></div></div>
       <div class="card"><div class="help">当前没有可展示的生效排班。请在下方“排班文件与维护”中选择、导入并配置排班。</div></div>`;
   }
   h += `<details class="advanced-panel"><summary>排班文件与维护</summary><div class="advanced-body">
     <div class="card"><div class="weekly-toolbar"><div><h2>排班文件库</h2><div class="infrast-plan-meta">这里仅负责选择、导入和维护排班文件，不会改动周计划任务。</div></div>
-    <div class="btn-row"><a class="btn btn-s" href="https://ark.yituliu.cn/tools/scheduleV2" target="_blank" rel="noopener noreferrer">↗ 打开一图流排班生成器</a>
+    <div class="btn-row"><a class="btn btn-s" href="https://ark.yituliu.cn/tools/scheduleV2" target="_blank" rel="noopener noreferrer">打开一图流排班生成器</a>
     <button class="btn btn-s" onclick="setInfrastImportOpen(true)">导入 JSON</button>
     <button class="btn btn-s" onclick="loadInfrastPlans()">刷新文件库</button></div></div></div>`;
   h += renderOperatorBox();
@@ -4289,9 +5063,9 @@ function renderInfrastPlanDetails(details, selectedIndex) {
   const selectAction = S.infrastImport.preview && details === S.infrastImport.preview.details
     ? 'selectInfrastPreviewPlanIndex' : 'selectInfrastPlanIndex';
   const shifts = plans.map((item, index) =>
-    `<button class="btn btn-s" onclick="${selectAction}(${index})" style="${index===safeIndex?'border-color:var(--ac);color:var(--ac)':''}">${esc(item.name || `班次 ${index+1}`)}</button>`
+    `<button class="btn ${index===safeIndex?'btn-p':'btn-s'}" onclick="${selectAction}(${index})">${esc(item.name || `班次 ${index+1}`)}</button>`
   ).join('');
-  let h = `<div class="infrast-details"><div class="card"><h2>🧭 ${esc(details.title)}</h2>
+  let h = `<div class="infrast-details"><div class="card"><h2>${esc(details.title)}</h2>
     <div class="infrast-plan-meta">文件 ${esc(details.filename)} · 作者 ${esc(details.author || '未注明')} · SHA-256 ${esc(details.sha256)} · 共 ${esc(details.plan_count)} 班</div>
     ${details.description ? `<div class="help">${esc(details.description)}</div>` : ''}
     <div class="infrast-shifts">${shifts}</div>
@@ -4330,38 +5104,38 @@ function renderInfrastPlanDetails(details, selectedIndex) {
 function renderTasks(isWeekly=false) {
   let h = '<div class="row"><div class="col-l">';
   // task list card
-  h += `<div class="card"><h2>${isWeekly ? '📅 '+planWeekdayName(S.weeklyDay)+'完整配置' : '🎮 一键长草'}</h2><ul class="tl" id="tlist">`;
+  h += `<div class="card"><h2>${isWeekly ? planWeekdayName(S.weeklyDay)+'完整配置' : '任务链配置'}</h2><ul class="tl" id="tlist">`;
   S.tasks.forEach((t, i) => {
     const enabled = t._enabled !== false;
     const sel = i === S.sel ? ' sel' : '';
     const icon = taskIcon(t.type);
     const name = t.name || taskName(t.type);
     h += `<li class="${sel}" data-i="${i}">
-      <div class="arrows"><button onclick="moveTask(${i},-1);ev(event)">▲</button><button onclick="moveTask(${i},1);ev(event)">▼</button></div>
+      <div class="arrows"><button type="button" onclick="moveTask(${i},-1);ev(event)" aria-label="上移">${svgIcon('up','icon icon-xs')}</button><button type="button" onclick="moveTask(${i},1);ev(event)" aria-label="下移">${svgIcon('down','icon icon-xs')}</button></div>
       <input type="checkbox" class="cb" ${enabled?'checked':''} onchange="toggleTask(${i},this.checked);ev(event)">
       <span class="tn${enabled?'':' off'}" onclick="selTask(${i})">${icon} ${esc(name)}</span>
-      <button class="gear" onclick="selTask(${i});ev(event)" title="设置">⚙</button>
-      <button class="gear" onclick="rmTask(${i});ev(event)" title="删除" style="color:var(--rd)">✕</button>
+      <button type="button" class="gear" onclick="selTask(${i});ev(event)" title="设置">设置</button>
+      <button type="button" class="gear gear-del" onclick="rmTask(${i});ev(event)" title="删除">×</button>
     </li>`;
   });
   h += '</ul>';
   // toolbar
   h += `<div class="tbar">
-    <select id="addType">${TASK_TYPES.map(t => `<option value="${t.type}">${t.icon} ${t.name}</option>`).join('')}</select>
-    <button onclick="addTask()">➕ 添加</button>
-    <button onclick="allTasks(true)">全选</button>
-    <button onclick="allTasks(false)">清空</button>
+    <select id="addType">${TASK_TYPES.map(t => `<option value="${t.type}">[${t.icon}] ${t.name}</option>`).join('')}</select>
+    <button type="button" onclick="addTask()">添加</button>
+    <button type="button" onclick="allTasks(true)">全选</button>
+    <button type="button" onclick="allTasks(false)">清空</button>
   </div>`;
   h += `<div class="tbar">
-    <button class="btn btn-p" onclick="${isWeekly?'saveWeeklyDay()':'saveTasks()'}" style="flex:1">💾 保存配置</button>
+    <button type="button" class="btn btn-p" onclick="${isWeekly?'saveWeeklyDay()':'saveTasks()'}" style="flex:1">保存配置</button>
   </div>`;
   h += `<div class="tbar">
-    <button class="start" onclick="doRun('${isWeekly ? S.weeklyDay : 'current'}')" ${S.status&&S.status.active?'disabled':''}>Link Start!</button>
+    <button type="button" class="start" onclick="doRun('${isWeekly ? S.weeklyDay : 'current'}')" ${S.status&&S.status.active?'disabled':''}>Link Start!</button>
   </div>`;
   h += `<div class="help" style="margin-top:10px"><label style="min-width:auto"><input type="checkbox" ${S.showResourceStages?'checked':''} onchange="setShowResourceStages(this.checked)"> 显示资源 JSON 中的其他关卡</label></div>`;
   const stageGroups = visibleStageGroups();
   if (stageGroups.length) {
-    h += '<div class="atip"><b>📢 活动/资源关卡提示</b><br>';
+    h += '<div class="atip"><b>活动 / 资源关卡提示</b><br>';
     stageGroups.forEach(a => {
       const src = a.source === 'resource-index' ? '资源索引' : '活动API';
       const left = Number.isInteger(a.days_left) ? ` 剩余 <b>${a.days_left}</b> 天` : '';
@@ -4372,14 +5146,14 @@ function renderTasks(isWeekly=false) {
       h += `<span class="tag">${esc(a.name)}</span>${esc(a.tip)} <b>${src}</b>${left}${sync}${nav}<br>`;
       a.stages.forEach(s => {
         const drop = s.Drop || '';
-        h += `&nbsp;&nbsp;▸ ${esc(s.Display)}${drop ? ' — '+esc(drop) : ''}<br>`;
+        h += `&nbsp;&nbsp;${svgIcon('right','icon icon-xs')} ${esc(s.Display)}${drop ? ' — '+esc(drop) : ''}<br>`;
       });
     });
     h += '</div>';
   }
   if (S.stageDiag && S.stageDiag.warnings && S.stageDiag.warnings.length) {
     h += '<div class="help" style="margin-top:10px"><b>资源诊断</b><br>';
-    S.stageDiag.warnings.forEach(w => h += `▸ ${esc(w)}<br>`);
+    S.stageDiag.warnings.forEach(w => h += `${svgIcon('right','icon icon-xs')} ${esc(w)}<br>`);
     const v = S.stageDiag.versions || {};
     if (v.runtime || v.clone) {
       h += `运行资源: ${esc((v.runtime||{}).last_updated || 'unknown')} / clone: ${esc((v.clone||{}).last_updated || 'unknown')}<br>`;
@@ -4392,7 +5166,7 @@ function renderTasks(isWeekly=false) {
   if (S.sel >= 0 && S.sel < S.tasks.length) {
     h += renderSettingsPanel(S.tasks[S.sel], S.sel);
   } else {
-    h += '<div class="card"><h2>⚙ 任务设置</h2><p style="color:var(--t2);font-size:13px">← 点击任务的 ⚙ 查看设置</p></div>';
+    h += '<div class="card"><h2>任务设置</h2><p class="cult-note">点击左侧任务查看或编辑参数</p></div>';
   }
   h += '</div></div>';
   return h;
@@ -4401,7 +5175,7 @@ function renderTasks(isWeekly=false) {
 function renderSettingsPanel(task, idx) {
   const t = task.type;
   const p = task.params || {};
-  let h = `<div class="card sp"><h2>⚙ ${taskIcon(t)} ${esc(task.name || taskName(t))} 设置</h2>`;
+  let h = `<div class="card sp"><h2>${taskIcon(t)} ${esc(task.name || taskName(t))} 设置</h2>`;
   h += `<div class="fg"><label>任务名</label><input type="text" value="${esc(task.name||'')}" onchange="S.tasks[${idx}].name=this.value;markTaskDirty();render()"></div>`;
 
   switch(t) {
@@ -4430,9 +5204,9 @@ function renderSettingsPanel(task, idx) {
     case 'Infrast':
       {
         const activeTab = S.infrastTab || 'gen';
-        h += `<div style="display:flex;gap:12px;border-bottom:1px solid var(--bd);margin-bottom:12px;padding-bottom:6px">
-          <button class="btn btn-s${activeTab==='gen'?' active':''}" onclick="S.infrastTab='gen';render()" style="${activeTab==='gen'?'border-color:var(--yl);color:var(--yl);font-weight:600':''}">常规设置</button>
-          <button class="btn btn-s${activeTab==='adv'?' active':''}" onclick="S.infrastTab='adv';render()" style="${activeTab==='adv'?'border-color:var(--yl);color:var(--yl);font-weight:600':''}">高级设置</button>
+        h += `<div class="tabs">
+          <button type="button" class="tab${activeTab==='gen'?' is-active':''}" onclick="S.infrastTab='gen';render()">常规设置</button>
+          <button type="button" class="tab${activeTab==='adv'?' is-active':''}" onclick="S.infrastTab='adv';render()">高级设置</button>
         </div>`;
 
         if (activeTab === 'gen') {
@@ -4449,16 +5223,16 @@ function renderSettingsPanel(task, idx) {
 
           const thVal = Math.round((p.threshold===undefined?0.3:p.threshold) * 100);
           h += `<div class="fg">
-            <label>心情心情阈值: <span id="th_val">${thVal}%</span></label>
+            <label>心情阈值: <span id="th_val" class="mono">${thVal}%</span></label>
             <input type="range" min="0" max="100" step="5" value="${thVal}" oninput="document.getElementById('th_val').textContent=this.value+'%'" onchange="setParam(${idx},'threshold',parseFloat(this.value)/100.0)" style="width:200px">
           </div>`;
 
-          h += `<div class="fg"><label>设施选择</label><div style="display:flex;flex-wrap:wrap;gap:6px;max-width:240px;background:var(--s2);padding:8px;border-radius:6px">`;
+          h += `<div class="fg"><label>设施选择</label><div class="fac-grid">`;
           const fac = p.facility || FACILITIES;
           FACILITIES.forEach(f => {
             const ck = fac.includes(f) ? 'checked' : '';
             const fName = FACILITY_MAP[f] || f;
-            h += `<label style="font-size:12px;display:flex;align-items:center;gap:3px;width:95px;color:var(--t1)"><input type="checkbox" ${ck} onchange="toggleFac(${idx},'${f}',this.checked)">${fName}</label>`;
+            h += `<label class="fac-item"><input type="checkbox" ${ck} onchange="toggleFac(${idx},'${f}',this.checked)">${fName}</label>`;
           });
           h += `</div></div>`;
 
@@ -4502,9 +5276,9 @@ function renderSettingsPanel(task, idx) {
     case 'Roguelike':
       {
         const activeTab = S.rogueTab || 'gen';
-        h += `<div style="display:flex;gap:12px;border-bottom:1px solid var(--bd);margin-bottom:12px;padding-bottom:6px">
-          <button class="btn btn-s${activeTab==='gen'?' active':''}" onclick="S.rogueTab='gen';render()" style="${activeTab==='gen'?'border-color:var(--yl);color:var(--yl);font-weight:600':''}">常规设置</button>
-          <button class="btn btn-s${activeTab==='adv'?' active':''}" onclick="S.rogueTab='adv';render()" style="${activeTab==='adv'?'border-color:var(--yl);color:var(--yl);font-weight:600':''}">高级设置</button>
+        h += `<div class="tabs">
+          <button type="button" class="tab${activeTab==='gen'?' is-active':''}" onclick="S.rogueTab='gen';render()">常规设置</button>
+          <button type="button" class="tab${activeTab==='adv'?' is-active':''}" onclick="S.rogueTab='adv';render()">高级设置</button>
         </div>`;
 
         if (activeTab === 'gen') {
@@ -4577,14 +5351,14 @@ function renderSettingsPanel(task, idx) {
 
   const vars = task.variants || [];
   if (vars.length) {
-    h += `<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--bd)">`;
-    h += `<div style="font-size:12px;color:var(--t2);margin-bottom:6px">📐 条件变体 (${vars.length}个)</div>`;
+    h += `<div class="variants-box">`;
+    h += `<div class="variants-title">条件变体 (${vars.length})</div>`;
     vars.forEach((v, vi) => {
       const cond = v.condition ? JSON.stringify(v.condition) : '默认';
       const vp = JSON.stringify(v.params || {});
-      h += `<div style="background:var(--s2);border-radius:6px;padding:8px;margin-bottom:6px;font-size:11px">
-        <div style="color:var(--yl)">条件: ${esc(cond)}</div>
-        <div>参数: ${esc(vp)}</div>
+      h += `<div class="variant-item">
+        <div class="variant-cond">条件: ${esc(cond)}</div>
+        <div class="mono">参数: ${esc(vp)}</div>
       </div>`;
     });
     h += '</div>';
@@ -4911,8 +5685,8 @@ function renderFightPanel(idx, p, task) {
   if (stageGroups.length) {
     stageGroups.forEach(a => {
       const label = a.source === 'resource-index'
-        ? `🧭 ${a.name} (${a.runtime_navigable ? '资源索引/可导航' : '资源索引/仅地图索引'})`
-        : `🎪 ${a.name} (剩${a.days_left}天)`;
+        ? `[资源] ${a.name} (${a.runtime_navigable ? '可导航' : '仅地图索引'})`
+        : `[活动] ${a.name} (剩${a.days_left}天)`;
       stageOpts += `<optgroup label="${esc(label)}">`;
       a.stages.forEach(s => {
         const drop = s.Drop ? ` — ${s.Drop}` : '';
@@ -4932,9 +5706,9 @@ function renderFightPanel(idx, p, task) {
   h += `<div class="fg"><label></label><input type="text" placeholder="手动输入关卡 (如 TD-8)" value="${esc(currentStage)}" onchange="setFightPrimaryStage(${idx},this.value)" style="width:220px"></div>`;
   const stStatus = activityStageStatus(currentStage);
   if (stStatus && stStatus.state === 'expired') {
-    h += `<div class="help" style="color:var(--rd)">⚠ 当前主关卡 <b>${esc(currentStage)}</b> 属于已结束的活动「${esc(stStatus.name||'')}」（${esc(stStatus.end||'')} 结束），MAA 已无法导航，会导致作战失败。请改为兜底关卡，或勾选下方“活动开放覆盖”让其按活动时间窗自动回落。</div>`;
+    h += `<div class="msg err">当前主关卡 <b>${esc(currentStage)}</b> 属于已结束的活动「${esc(stStatus.name||'')}」（${esc(stStatus.end||'')} 结束），MAA 已无法导航，会导致作战失败。请改为兜底关卡，或勾选下方“活动开放覆盖”让其按活动时间窗自动回落。</div>`;
   } else if (stStatus && stStatus.state === 'active' && !stStatus.navigable) {
-    h += `<div class="help" style="color:var(--or)">⚠ 当前主关卡 <b>${esc(currentStage)}</b> 在官方活动开放期内，但没有独立的活动导航配置；已允许选择，MAA 可能通过通用导航进入，请保留兜底关卡。</div>`;
+    h += `<div class="msg warn">当前主关卡 <b>${esc(currentStage)}</b> 在官方活动开放期内，但没有独立的活动导航配置；已允许选择，MAA 可能通过通用导航进入，请保留兜底关卡。</div>`;
   }
 
   h += `<div class="fg"><label>活动开放覆盖</label>
@@ -5018,7 +5792,7 @@ function field_tag_chips(idx, key, label, presets, vals, ph) {
   const selectedHtml = list.length
     ? `<div class="chip-selected">${list.map((item, ci) => `<span class="chip-tag">${esc(item)}<button type="button" title="移除" onclick="removeTagChipAt(${idx},'${key}',${ci})">×</button></span>`).join('')}</div>`
     : `<div style="font-size:12px;color:var(--t2);margin-bottom:6px">暂未选择（点击下方常用项或手动添加）</div>`;
-  const presetHtml = `<div class="pill-group">${presets.map((p, pi) => {
+  const presetHtml = `<div class="pill-group">${presets.map(p => {
     const on = active.has(p) ? ' on' : '';
     return `<button type="button" class="pill-btn${on}" data-preset="${esc(p)}" onclick="toggleTagChip(${idx},'${key}',this.dataset.preset)">${active.has(p)?'✓ ':''}${esc(p)}</button>`;
   }).join('')}</div>`;
@@ -5219,20 +5993,49 @@ function getDefaultParams(type) {
 function bindTaskEvents() {}
 
 // ─── Logs & Failure Screenshots ───
-function renderLogs() {
+function setLogTab(tab) {
+  S.logTab = tab === 'core' ? 'core' : 'main';
+  const mainBtn = document.getElementById('logTabMain');
+  const coreBtn = document.getElementById('logTabCore');
+  const mainPane = document.getElementById('logPaneMain');
+  const corePane = document.getElementById('logPaneCore');
+  if (mainBtn && mainBtn.classList) mainBtn.classList.toggle('is-active', S.logTab === 'main');
+  if (coreBtn && coreBtn.classList) coreBtn.classList.toggle('is-active', S.logTab === 'core');
+  if (mainPane && mainPane.classList) mainPane.classList.toggle('is-active', S.logTab === 'main');
+  if (corePane && corePane.classList) corePane.classList.toggle('is-active', S.logTab === 'core');
+}
+function renderSnapshotBoxHtml() {
   const snaps = Array.isArray(S.snapshots) ? S.snapshots : [];
   const snapListHtml = snaps.length
-    ? `<div class="snap-grid">${snaps.map((s, si) => `<button type="button" class="snap-item${S.selectedSnapshot===s.id?' on':''}" data-sid="${esc(s.id)}" onclick="selectFailureSnapshot(this.dataset.sid)"><div style="font-weight:600">${esc(s.category)}</div><div style="color:var(--t2);font-size:11px;margin-top:2px">${esc(s.time)} · ${esc(s.size_kb)} KB</div><div style="color:var(--t2);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.name)}</div></button>`).join('')}</div>`
+    ? `<div class="snap-grid">${snaps.map(s => `<button type="button" class="snap-item${S.selectedSnapshot===s.id?' on':''}" data-sid="${esc(s.id)}" onclick="selectFailureSnapshot(this.dataset.sid)"><div style="font-weight:600">${esc(s.category)}</div><div style="color:var(--t2);font-size:11px;margin-top:2px">${esc(s.time)} · ${esc(s.size_kb)} KB</div><div style="color:var(--t2);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.name)}</div></button>`).join('')}</div>`
     : `<div class="help" style="margin-bottom:6px">暂无启动健康检查或失败现场截图。当任务触发异常采集或运行「启动健康检查」后，可在此直接查看游戏画面快照。</div>`;
   const curSnap = snaps.find(x => x.id === S.selectedSnapshot);
   const previewHtml = curSnap
     ? `<div class="snap-preview"><div style="font-size:12px;color:var(--t2);margin-bottom:8px">${esc(curSnap.category)} · ${esc(curSnap.name)} (${esc(curSnap.time)})</div><img src="/api/failure-snapshots/image?id=${encodeURIComponent(curSnap.id)}&_t=${encodeURIComponent(curSnap.time)}" alt="${esc(curSnap.name)}" loading="lazy"></div>`
     : '';
-  return `<div class="card"><h2>🖼 失败与启动诊断截图</h2><div id="snap_box">${snapListHtml}${previewHtml}</div>
-    <div class="btn-row"><button class="btn btn-s" onclick="loadLogs()">🔄 刷新日志与截图</button></div></div>
-    <div class="card"><h2>📄 运行日志</h2><div class="logbox" id="logbox" style="max-height:350px">加载中...</div>
-    <div class="btn-row"><button class="btn btn-s" onclick="loadLogs()">🔄 刷新</button></div></div>
-    <div class="card"><h2>🔍 MaaCore 日志</h2><div class="logbox" id="corelog" style="max-height:350px">加载中...</div></div>`;
+  return snapListHtml + previewHtml;
+}
+function renderLogs() {
+  const tab = S.logTab === 'core' ? 'core' : 'main';
+  return `<section class="card" style="padding:0">
+    <div class="control-strip">
+      <div class="tabs" style="margin:0;border:0">
+        <button type="button" id="logTabMain" class="tab${tab==='main'?' is-active':''}" onclick="setLogTab('main')">主运行日志</button>
+        <button type="button" id="logTabCore" class="tab${tab==='core'?' is-active':''}" onclick="setLogTab('core')">MaaCore 日志</button>
+      </div>
+      <div class="control-group"><button type="button" class="btn btn-sm btn-s" onclick="loadLogs()">刷新日志与截图</button></div>
+    </div>
+    <div id="logPaneMain" class="log-pane${tab==='main'?' is-active':''}" style="padding:14px 24px">
+      <div class="logbox" id="logbox">加载中...</div>
+    </div>
+    <div id="logPaneCore" class="log-pane${tab==='core'?' is-active':''}" style="padding:14px 24px">
+      <div class="logbox" id="corelog">加载中...</div>
+    </div>
+  </section>
+  <section class="card">
+    <h2>失败与启动诊断截图</h2>
+    <div id="snap_box">${renderSnapshotBoxHtml()}</div>
+  </section>`;
 }
 async function loadLogs() {
   const [d, snapRes] = await Promise.all([
@@ -5244,35 +6047,51 @@ async function loadLogs() {
     S.selectedSnapshot = S.snapshots[0].id;
   }
   const snapBox = document.getElementById('snap_box');
-  if (snapBox) {
-    const snaps = S.snapshots;
-    const snapListHtml = snaps.length
-      ? `<div class="snap-grid">${snaps.map(s => `<button type="button" class="snap-item${S.selectedSnapshot===s.id?' on':''}" data-sid="${esc(s.id)}" onclick="selectFailureSnapshot(this.dataset.sid)"><div style="font-weight:600">${esc(s.category)}</div><div style="color:var(--t2);font-size:11px;margin-top:2px">${esc(s.time)} · ${esc(s.size_kb)} KB</div><div style="color:var(--t2);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.name)}</div></button>`).join('')}</div>`
-      : `<div class="help" style="margin-bottom:6px">暂无启动健康检查或失败现场截图。当任务触发异常采集或运行「启动健康检查」后，可在此直接查看游戏画面快照。</div>`;
-    const curSnap = snaps.find(x => x.id === S.selectedSnapshot);
-    const previewHtml = curSnap
-      ? `<div class="snap-preview"><div style="font-size:12px;color:var(--t2);margin-bottom:8px">${esc(curSnap.category)} · ${esc(curSnap.name)} (${esc(curSnap.time)})</div><img src="/api/failure-snapshots/image?id=${encodeURIComponent(curSnap.id)}&_t=${encodeURIComponent(curSnap.time)}" alt="${esc(curSnap.name)}" loading="lazy"></div>`
-      : '';
-    snapBox.innerHTML = snapListHtml + previewHtml;
-  }
+  if (snapBox) snapBox.innerHTML = renderSnapshotBoxHtml();
   const el = document.getElementById('logbox');
   if (el) { el.textContent = d.log || '暂无'; el.scrollTop = el.scrollHeight; }
   const el2 = document.getElementById('corelog');
-  if (el2) el2.textContent = d.core_log || '暂无';
+  if (el2) { el2.textContent = d.core_log || '暂无'; el2.scrollTop = el2.scrollHeight; }
 }
 function selectFailureSnapshot(sid) {
   S.selectedSnapshot = sid;
+  const snapBox = document.getElementById('snap_box');
+  if (snapBox) {
+    snapBox.innerHTML = renderSnapshotBoxHtml();
+    return;
+  }
   if (S.page === 'logs') render();
 }
 
-// ─── Cron (Visual + Raw) ───
+// ─── Cron (Visual + Raw + Live Summary) ───
+function renderCronSummaryHtml(content) {
+  const lines = String(content || '').split(/\r?\n/);
+  const rows = [];
+  let inManaged = false;
+  lines.forEach(raw => {
+    const line = raw.trim();
+    if (!line) return;
+    if (line.includes('BEGIN MAA')) { inManaged = true; return; }
+    if (line.includes('END MAA')) { inManaged = false; return; }
+    if (line.startsWith('#')) return;
+    const parts = line.split(/\s+/);
+    if (parts.length >= 6) {
+      const expr = parts.slice(0, 5).join(' ');
+      const cmd = parts.slice(5).join(' ');
+      const kind = inManaged ? '受管' : '自定义';
+      rows.push(`<tr><td class="mono">${esc(expr)}</td><td><span class="badge ${inManaged?'primary':''}">${kind}</span></td><td class="mono" style="word-break:break-all">${esc(cmd)}</td></tr>`);
+    }
+  });
+  if (!rows.length) return '<div class="help">暂无已启用的定时条目。</div>';
+  return `<div class="table-wrap"><table class="data-table"><thead><tr><th>触发规则</th><th>来源</th><th>执行命令</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
+}
 function renderCron() {
   const vc = S.visualCron || {};
   const nextText = vc.next_daily_for
     ? new Date(vc.next_daily_for).toLocaleString('zh-CN', {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})
     : '暂无已启用的日常定时';
 
-  let dailyCard = `<div class="card"><h2>⏰ 每日自动刷取时间</h2>`;
+  let dailyCard = `<div class="card"><h2>每日自动刷取时间</h2>`;
   if (vc.infrast_managed) {
     dailyCard += `<div class="info-box"><span>受管模式</span><strong>已由「周基建排班」接管日常定时</strong>
       <div class="infrast-plan-meta">当前日常刷取时间按 24 小时基建排班表自动触发（下次运行：${esc(nextText)}）。如需改回普通固定时间，请先在基建排班页停用托管。</div></div>
@@ -5280,12 +6099,12 @@ function renderCron() {
   } else {
     const customLocked = (vc.custom_daily_count || 0) > 0;
     if (customLocked) {
-      dailyCard += `<div class="info-box" style="border-color:var(--yl)"><span>自定义规则提示</span><strong>检测到 ${esc(vc.custom_daily_count)} 条自定义参数的日常定时</strong>
+      dailyCard += `<div class="info-box" style="border-color:var(--warn-line)"><span>自定义规则提示</span><strong>检测到 ${esc(vc.custom_daily_count)} 条自定义参数的日常定时</strong>
         <div class="infrast-plan-meta">可视化面板已锁定日常时段，避免误覆盖自定义参数；请展开下方「高级模式」直接编辑原始 crontab（下方自动更新时间仍可独立保存）。</div></div>`;
     }
     const slots = (Array.isArray(vc.daily_times) && vc.daily_times.length) ? vc.daily_times : ['04:30', '16:30'];
     const slotDisabled = (!vc.daily_enabled || customLocked) ? 'disabled' : '';
-    const slotHtml = slots.map((t, idx) => `<span class="slot-chip"><input type="time" value="${esc(t)}" onchange="updateVisualSlot(${idx},this.value)" ${slotDisabled}><button type="button" class="btn btn-s" style="padding:2px 7px" onclick="removeVisualSlot(${idx})" ${(!vc.daily_enabled || customLocked || slots.length<=1)?'disabled':''}>×</button></span>`).join('');
+    const slotHtml = slots.map((t, idx) => `<span class="slot-chip"><input type="time" value="${esc(t)}" onchange="updateVisualSlot(${idx},this.value)" ${slotDisabled}><button type="button" class="btn btn-sm btn-s" style="padding:0 7px" onclick="removeVisualSlot(${idx})" ${(!vc.daily_enabled || customLocked || slots.length<=1)?'disabled':''}>×</button></span>`).join('');
     dailyCard += `<div class="fg"><label style="min-width:140px">启用每日定时刷取</label><input type="checkbox" ${vc.daily_enabled?'checked':''} ${customLocked?'disabled':''} onchange="toggleVisualDaily(this.checked)">
       <span style="font-size:12px;color:var(--t2)">下次预计运行：<b>${esc(nextText)}</b></span></div>
       <div class="slot-list">${slotHtml}<button type="button" class="btn btn-s" onclick="addVisualSlot()" ${slotDisabled}>+ 添加时间点</button></div>
@@ -5294,28 +6113,40 @@ function renderCron() {
         <button type="button" class="pill-btn" ${customLocked?'disabled':''} onclick="applyVisualPreset(['04:30','12:30','20:30'])">早中晚三次 (04:30/12:30/20:30)</button>
         <button type="button" class="pill-btn" ${customLocked?'disabled':''} onclick="applyVisualPreset(['10:00'])">每日单次 (10:00)</button>
       </div>
-      ${customLocked ? '' : '<div class="btn-row"><button type="button" class="btn btn-p" onclick="saveVisualCron()">💾 保存定时设置</button></div>'}`;
+      ${customLocked ? '' : '<div class="btn-row"><button type="button" class="btn btn-p" onclick="saveVisualCron()">保存定时设置</button></div>'}`;
   }
   dailyCard += `</div>`;
 
   const updTimeVal = vc.update_time === undefined ? '03:30' : vc.update_time;
   const apkUpdTimeVal = vc.apk_update_time === undefined ? '04:00' : vc.apk_update_time;
-  const updateCard = `<div class="card"><h2>🔄 每日自动更新（MAA 资源与客户端）</h2>
+  const updateCard = `<div class="card"><h2>每日自动更新（MAA 资源与客户端）</h2>
     <div class="fg"><label style="min-width:155px">自动更新 MAA 资源</label><input type="checkbox" ${vc.update_enabled?'checked':''} onchange="S.visualCron.update_enabled=this.checked;render()">
-      <label style="min-width:70px;margin-left:8px">更新时间</label><input type="time" value="${esc(updTimeVal)}" onchange="S.visualCron.update_time=this.value" ${!vc.update_enabled?'disabled':''} style="padding:5px 8px;border-radius:6px;border:1px solid var(--bd);background:var(--s3);color:var(--t1)">
+      <label style="min-width:70px;margin-left:8px">更新时间</label><input type="time" value="${esc(updTimeVal)}" onchange="S.visualCron.update_time=this.value" ${!vc.update_enabled?'disabled':''}>
     </div>
     <div class="fg"><label style="min-width:155px">自动检查/更新游戏客户端</label><input type="checkbox" ${vc.apk_update_enabled?'checked':''} onchange="S.visualCron.apk_update_enabled=this.checked;render()">
-      <label style="min-width:70px;margin-left:8px">检查时间</label><input type="time" value="${esc(apkUpdTimeVal)}" onchange="S.visualCron.apk_update_time=this.value" ${!vc.apk_update_enabled?'disabled':''} style="padding:5px 8px;border-radius:6px;border:1px solid var(--bd);background:var(--s3);color:var(--t1)">
+      <label style="min-width:70px;margin-left:8px">检查时间</label><input type="time" value="${esc(apkUpdTimeVal)}" onchange="S.visualCron.apk_update_time=this.value" ${!vc.apk_update_enabled?'disabled':''}>
     </div>
     <div class="help" style="margin-bottom:10px">• MAA 资源建议设在首次日常前 30~60 分钟（默认 03:30）。<br>• 客户端检查：官服与 B 服检测到新包自动下载覆盖安装；国际服/日服/韩服自动比对官方版本并推送更新提醒（若设置页配置了自定义 APK/XAPK 直链亦可自动安装）。</div>
-    <div class="btn-row"><button type="button" class="btn btn-p" onclick="saveVisualCron()">💾 保存定时设置</button></div>
+    <div class="btn-row"><button type="button" class="btn btn-p" onclick="saveVisualCron()">保存定时设置</button></div>
   </div>`;
 
-  const rawCard = `<details id="cron_adv_details" class="advanced-panel"${S.cronAdvOpen?' open':''} ontoggle="S.cronAdvOpen=this.open"><summary>高级模式：直接编辑原始 Crontab</summary><div class="advanced-body card">
-    <textarea id="crontext" spellcheck="false">加载中...</textarea>
-    <div class="btn-row"><button class="btn btn-p" onclick="saveCron()">💾 保存原始 Crontab</button></div>
-    <div class="help"><b>格式:</b> 分 时 日 月 周 命令<br>
-    <b>示例:</b> <code>0 10 * * * /root/maa-scripts/maa-run.sh daily >> /var/log/maa/cron.log 2>&1</code></div>
+  const rawCard = `<details id="cron_adv_details" class="advanced-panel"${S.cronAdvOpen?' open':''} ontoggle="S.cronAdvOpen=this.open"><summary>高级模式：原始 Crontab 与规则总览</summary><div class="advanced-body">
+    <section class="seam-row seam-2">
+      <div class="seam-cell">
+        <div class="seam-pane-head" style="padding:0 0 12px;border-bottom:1px solid var(--border);margin-bottom:12px">
+          <h2>原始 Crontab 编辑</h2><span class="sub">分 时 日 月 周 命令</span>
+        </div>
+        <textarea id="crontext" spellcheck="false" style="min-height:260px" oninput="const el=document.getElementById('cronSummary');if(el)el.innerHTML=renderCronSummaryHtml(this.value);">加载中...</textarea>
+        <div class="btn-row"><button type="button" class="btn btn-p" onclick="saveCron()">保存原始 Crontab</button></div>
+        <div class="help"><b>示例:</b> <code>0 10 * * * /root/maa-scripts/maa-run.sh daily >> /var/log/maa/cron.log 2>&1</code></div>
+      </div>
+      <div class="seam-cell">
+        <div class="seam-pane-head" style="padding:0 0 12px;border-bottom:1px solid var(--border);margin-bottom:12px">
+          <h2>生效规则总览</h2><span class="sub">实时解析</span>
+        </div>
+        <div id="cronSummary"><div class="help">正在读取...</div></div>
+      </div>
+    </section>
   </div></details>`;
 
   return dailyCard + updateCard + rawCard;
@@ -5368,13 +6199,19 @@ async function loadCron() {
       const m = document.getElementById('main');
       if (m) m.innerHTML = renderCron();
     }
+    const rawContent = res.raw_content || '';
     const el = document.getElementById('crontext');
-    if (el) el.value = res.raw_content || '';
+    if (el) el.value = rawContent;
+    const sum = document.getElementById('cronSummary');
+    if (sum) sum.innerHTML = renderCronSummaryHtml(rawContent);
     return;
   }
   const d = await api('crontab');
+  const content = d.content || '';
   const el = document.getElementById('crontext');
-  if (el) el.value = d.content || '';
+  if (el) el.value = content;
+  const sum = document.getElementById('cronSummary');
+  if (sum) sum.innerHTML = renderCronSummaryHtml(content);
 }
 async function saveVisualCron() {
   const vc = S.visualCron || {};
@@ -5399,7 +6236,7 @@ async function saveVisualCron() {
   }
   await loadAll();
   await loadCron();
-  showMsg('ok', '定时设置已保存 ✓');
+  showMsg('ok', '定时设置已保存');
 }
 async function saveCron() {
   const v = document.getElementById('crontext').value;
@@ -5408,7 +6245,7 @@ async function saveCron() {
     await loadAll();
     await loadCron();
   }
-  showMsg(r.ok ? 'ok' : 'err', r.ok ? '定时任务已保存 ✓' : '保存失败');
+  showMsg(r.ok ? 'ok' : 'err', r.ok ? '定时任务已保存' : ('保存失败' + (r.error ? ': ' + r.error : '')));
 }
 
 // ─── Settings & Connection ───
@@ -5417,8 +6254,8 @@ function secretInputHtml(id, secretKey, hasVal, ph) {
   const activeSaved = hasVal && !cleared;
   const placeholder = activeSaved ? '已保存（留空保持不变）' : (cleared ? '已标记清除（点击保存生效）' : (ph || ''));
   const badge = activeSaved
-    ? `<button type="button" class="btn btn-s" style="padding:3px 8px;font-size:11px" onclick="S.rtSecretsCleared['${secretKey}']=true;renderConnPreservingFiles()">清除</button>`
-    : (cleared ? `<button type="button" class="btn btn-s" style="padding:3px 8px;font-size:11px" onclick="delete S.rtSecretsCleared['${secretKey}'];renderConnPreservingFiles()">撤销清除</button>` : '');
+    ? `<button type="button" class="btn btn-sm btn-s" onclick="S.rtSecretsCleared['${secretKey}']=true;renderConnPreservingFiles()">清除</button>`
+    : (cleared ? `<button type="button" class="btn btn-sm btn-s" onclick="delete S.rtSecretsCleared['${secretKey}'];renderConnPreservingFiles()">撤销清除</button>` : '');
   return `<input type="password" id="${id}" value="" placeholder="${esc(placeholder)}" autocomplete="new-password" style="width:220px">${badge}`;
 }
 function renderConnPreservingFiles() {
@@ -5464,10 +6301,10 @@ function renderConn() {
     ? `<span class="rt-badge ok">已安装 (${esc(diag.active_package || rt.package_name || '')})</span>`
     : (diag.package_installed === false ? `<span class="rt-badge warn">未检测到 ${esc(diag.active_package || rt.package_name || '')}</span>` : '');
   const lockBadge = diag.lockscreen_secure
-    ? `<span class="rt-badge warn">⚠ 已设密码/图案锁屏</span>`
-    : (diag.adb_online ? `<span class="rt-badge ok">✓ 锁屏状态正常</span>` : `<span class="rt-badge">ADB 离线</span>`);
+    ? `<span class="rt-badge warn">已设密码/图案锁屏</span>`
+    : (diag.adb_online ? `<span class="rt-badge ok">锁屏状态正常</span>` : `<span class="rt-badge">ADB 离线</span>`);
   const dozeBadge = diag.doze_whitelisted === true
-    ? `<span class="rt-badge ok">✓ 游戏已加入省电白名单</span>`
+    ? `<span class="rt-badge ok">游戏已加入省电白名单</span>`
     : (diag.doze_whitelisted === false ? `<span class="rt-badge warn">建议将游戏设为后台无限制</span>` : '');
   const updModeDesc = cu.mode === 'custom_url'
     ? '已启用自定义安装包直链全自动下载与 APK/XAPK 覆盖安装'
@@ -5477,7 +6314,7 @@ function renderConn() {
         ? 'B 站游戏中心官方直链全自动下载覆盖更新'
         : '官方版本强更检测 + 多渠道告警 + 一键拉起 Play 商店 / 自定义 APK·XAPK 分包安装'));
 
-  let h = `<div class="card"><h2>📱 客户端版本与手机挂机策略</h2>
+  let h = `<div class="card"><h2>客户端版本与手机挂机策略</h2>
     <div class="fg"><label style="min-width:130px">明日方舟客户端</label>
       <select id="rt_client_type" style="width:200px">
         ${[['Official','官服 (Official)'],['Bilibili','B服 (Bilibili)'],['YoStarEN','国际服 (YoStarEN)'],['YoStarJP','日服 (YoStarJP)'],['YoStarKR','韩服 (YoStarKR)']].map(([v,n]) => `<option value="${v}" ${rt.client_type===v?'selected':''}>${esc(n)}</option>`).join('')}
@@ -5486,8 +6323,8 @@ function renderConn() {
     </div>
     <div class="fg"><label style="min-width:130px">客户端更新能力</label>
       <span style="font-size:12px;color:var(--t2)">${esc(updModeDesc)}</span>
-      <button type="button" class="btn btn-s" style="padding:3px 9px;font-size:12px" onclick="doApkUpdate()">🔍 检查客户端更新</button>
-      <button type="button" class="btn btn-s" style="padding:3px 9px;font-size:12px" onclick="openClientStoreUI()">📲 在手机打开商店页</button>
+      <button type="button" class="btn btn-sm btn-s" onclick="doApkUpdate()">检查客户端更新</button>
+      <button type="button" class="btn btn-sm btn-s" onclick="openClientStoreUI()">在手机打开商店页</button>
     </div>
     <div class="fg"><label style="min-width:130px">自定义安装包直链</label>
       <input type="text" id="rt_custom_pkg_url" value="${esc(cu.custom_package_url||'')}" placeholder="选填 https://... (.apk 或海外服 .xapk/.apkm)" style="width:280px">
@@ -5510,17 +6347,17 @@ function renderConn() {
     </div>
     <div class="atip" style="margin-top:8px">
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px"><b>宿主物理环境诊断</b> ${lockBadge} ${dozeBadge}
-        <button type="button" class="btn btn-s" style="padding:2px 8px;font-size:11px;margin-left:auto" onclick="refreshHostDiag()">🔄 重新检测</button>
+        <button type="button" class="btn btn-sm btn-s" style="margin-left:auto" onclick="refreshHostDiag()">重新检测</button>
       </div>
       <div>• <b>锁屏检查：</b>${esc(diag.lockscreen_hint || '点击“重新检测”读取当前锁屏状态')}</div>
       <div>• <b>省电建议：</b>${esc(diag.doze_hint || '建议在系统电池设置中允许明日方舟后台无限制运行。')}</div>
     </div>
   </div>`;
 
-  h += `<div class="card"><h2>🌐 网络代理与 GitHub 镜像加速</h2>
+  h += `<div class="card"><h2>网络代理与 GitHub 镜像加速</h2>
     <div class="fg"><label style="min-width:130px">HTTP/SOCKS5 代理</label>
       <input type="text" id="rt_proxy" value="${esc(net.http_proxy||'')}" placeholder="如 http://127.0.0.1:7890（留空直连）" style="width:280px">
-      <span style="font-size:12px;color:var(--t2)">用于 MAA 更新、关卡活动拉取及外网通知推送（自动绕过 127.0.0.1 本地 ADB）</span>
+      <span style="font-size:12px;color:var(--t2)">用于 MAA 更新、关卡活动拉取、目录头像同步及外网通知推送（自动绕过 127.0.0.1 本地 ADB）</span>
     </div>
     <div class="fg"><label style="min-width:130px">GitHub 镜像前缀</label>
       <input type="text" id="rt_mirror" value="${esc(net.github_mirror||'')}" placeholder="如 https://ghfast.top（留空使用官方源）" style="width:280px">
@@ -5528,7 +6365,7 @@ function renderConn() {
     </div>
   </div>`;
 
-  h += `<div class="card"><h2>🔔 消息通知渠道（微信 / Bark / 飞书钉钉企微 / Telegram）</h2>
+  h += `<div class="card"><h2>消息通知渠道（微信 / Bark / 飞书钉钉企微 / Telegram）</h2>
     <div class="fg"><label style="min-width:130px">启用通知推送</label>
       <input type="checkbox" id="rt_notify_enabled" ${ntf.enabled?'checked':''}>
       <span style="font-size:12px;color:var(--t2)">任务完成、异常告警、公招高星与培养专精进度将推送到以下已勾选渠道${rt.legacy_tg_configured?'（检测到旧版 tg.txt 兜底可用）':''}</span>
@@ -5567,28 +6404,38 @@ function renderConn() {
     </div>
 
     <div class="btn-row">
-      <button type="button" class="btn btn-p" onclick="saveRuntimeSettingsUI()">💾 保存全局设置</button>
-      <button type="button" class="btn btn-s" onclick="testNotifyUI()">📨 保存并发送测试通知</button>
+      <button type="button" class="btn btn-p" onclick="saveRuntimeSettingsUI()">保存全局设置</button>
+      <button type="button" class="btn btn-s" onclick="testNotifyUI()">保存并发送测试通知</button>
     </div>
   </div>`;
 
-  h += `<div class="card"><h2>📦 配置一键备份与恢复</h2>
+  h += `<div class="card"><h2>配置一键备份与恢复</h2>
     <div class="fg"><label style="min-width:170px">导出包含通知密钥/Token</label><input type="checkbox" id="bk_include_secrets">
       <span style="font-size:12px;color:var(--t2)">默认脱敏导出（分享排障更安全）；重装迁移自用可勾选包含密钥</span>
     </div>
     <div class="btn-row">
-      <button type="button" class="btn btn-s" onclick="exportBackupUI()">⬇ 导出配置备份 (.json)</button>
-      <label class="btn btn-s" style="cursor:pointer;display:inline-flex;align-items:center">⬆ 选择备份文件恢复<input type="file" accept=".json,application/json" style="display:none" onchange="importBackupUI(this)"></label>
+      <button type="button" class="btn btn-s" onclick="exportBackupUI()">导出配置备份 (.json)</button>
+      <label class="btn btn-s" style="cursor:pointer;display:inline-flex;align-items:center">选择备份文件恢复<input type="file" accept=".json,application/json" style="display:none" onchange="importBackupUI(this)"></label>
     </div>
   </div>`;
 
   h += `<details id="conn_adv_details" class="advanced-panel"${S.connAdvOpen?' open':''} ontoggle="S.connAdvOpen=this.open"><summary>高级底层配置（default.toml 连接配置 / cli.toml）</summary><div class="advanced-body">
-    <div class="card"><h2>🔗 连接配置 (profiles/default.toml)</h2>
-      <textarea id="proftext" spellcheck="false" style="min-height:200px">加载中...</textarea>
-      <div class="btn-row"><button class="btn btn-p" onclick="saveConn('profile')">💾 保存连接</button></div></div>
-    <div class="card"><h2>⚙ CLI 配置 (cli.toml)</h2>
-      <textarea id="clitext" spellcheck="false" style="min-height:180px">加载中...</textarea>
-      <div class="btn-row"><button class="btn btn-p" onclick="saveConn('cli')">💾 保存CLI</button></div></div>
+    <section class="seam-row seam-2-eq">
+      <div class="seam-cell">
+        <div class="seam-pane-head" style="padding:0 0 12px;border-bottom:1px solid var(--border);margin-bottom:12px">
+          <h2>连接配置</h2><span class="sub mono">profiles/default.toml</span>
+        </div>
+        <textarea id="proftext" spellcheck="false" style="min-height:240px">加载中...</textarea>
+        <div class="btn-row"><button type="button" class="btn btn-p" onclick="saveConn('profile')">保存连接配置</button></div>
+      </div>
+      <div class="seam-cell">
+        <div class="seam-pane-head" style="padding:0 0 12px;border-bottom:1px solid var(--border);margin-bottom:12px">
+          <h2>CLI 配置</h2><span class="sub mono">cli.toml</span>
+        </div>
+        <textarea id="clitext" spellcheck="false" style="min-height:240px">加载中...</textarea>
+        <div class="btn-row"><button type="button" class="btn btn-p" onclick="saveConn('cli')">保存 CLI 配置</button></div>
+      </div>
+    </section>
   </div></details>`;
   return h;
 }
@@ -5669,7 +6516,7 @@ async function loadConn(forceDiag=false) {
 }
 async function refreshHostDiag() {
   await loadConn(true);
-  showMsg('ok', '手机锁屏与环境诊断已刷新 ✓');
+  showMsg('ok', '手机锁屏与环境诊断已刷新');
 }
 async function saveRuntimeSettingsUI(silent=false) {
   const payload = collectRuntimeSettingsPayload();
@@ -5689,7 +6536,7 @@ async function saveRuntimeSettingsUI(silent=false) {
   await loadConn(false);
   if (!silent) {
     const syncNote = Array.isArray(r.synced_files) && r.synced_files.length ? `（已同步 ${r.synced_files.length} 个任务文件）` : '';
-    showMsg('ok', '全局设置已保存 ✓' + syncNote);
+    showMsg('ok', '全局设置已保存' + syncNote);
   }
   return true;
 }
@@ -5725,7 +6572,7 @@ async function exportBackupUI() {
   a.click();
   a.remove();
   URL.revokeObjectURL(url);
-  showMsg('ok', '配置备份已导出 ✓');
+  showMsg('ok', '配置备份已导出');
 }
 async function importBackupUI(inputEl) {
   const file = inputEl && inputEl.files && inputEl.files[0];
@@ -5748,7 +6595,7 @@ async function importBackupUI(inputEl) {
     }
     await loadAll();
     await loadConn(false);
-    showMsg('ok', `已成功恢复 ${r.restored_count || 0} 项配置${r.crontab_restored ? '及定时任务' : ''} ✓`);
+    showMsg('ok', `已成功恢复 ${r.restored_count || 0} 项配置${r.crontab_restored ? '及定时任务' : ''}`);
   } catch (err) {
     showMsg('err', '读取备份文件失败: ' + (err.message || err));
   } finally {
@@ -5759,7 +6606,7 @@ async function saveConn(which) {
   const val = document.getElementById(which === 'profile' ? 'proftext' : 'clitext').value;
   const r = await api('files', {method:'POST', headers:{'Content-Type':'application/json'},
     body:JSON.stringify({file:which, content:val})});
-  showMsg(r.ok ? 'ok' : 'err', r.ok ? '已保存 ✓' : '保存失败');
+  showMsg(r.ok ? 'ok' : 'err', r.ok ? '已保存' : ('保存失败' + (r.error ? ': ' + r.error : '')));
 }
 
 function esc(s) { if (s === null || s === undefined) return ''; return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
@@ -5774,11 +6621,14 @@ document.addEventListener('keydown', event => {
 </script>
 </body>
 </html>'''.replace(
+        '/* __WEBUI_STYLESHEET__ */',
+        _read_webui_asset('maa-webui.css'),
+    ).replace(
         '/* __WEEKLY_EDITOR_SCRIPT__ */',
-        (Path(__file__).parent / 'maa-weekly-editor.js').read_text(encoding='utf-8'),
+        _read_webui_asset('maa-weekly-editor.js'),
     ).replace(
         '/* __CULTIVATION_UI_SCRIPT__ */',
-        (Path(__file__).parent / 'maa-cultivation-ui.js').read_text(encoding='utf-8'),
+        _read_webui_asset('maa-cultivation-ui.js'),
     )
 
 
@@ -5801,6 +6651,22 @@ SENSITIVE_NO_CORS_PATHS = (
     "/api/backup/import",
     "/api/apk-update",
     "/api/apk-open-store",
+    "/api/schedule/visual",
+    "/api/activity-agent",
+    "/api/activity-agent/settings",
+    "/api/activity-agent/run",
+    "/api/cultivation/settings",
+    "/api/cultivation/goal",
+    "/api/cultivation/goal-state",
+    "/api/cultivation/balance",
+    "/api/cultivation/mastery-settings",
+    "/api/cultivation/mastery-plan",
+    "/api/cultivation/mastery-plan-state",
+    "/api/cultivation/mastery-schedule",
+    "/api/cultivation/mastery-run",
+    "/api/cultivation/elite-run",
+    "/api/cultivation/scan",
+    "/api/cultivation/run",
 )
 
 
@@ -5811,14 +6677,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 
     def _allows_cors(self):
-        req_path = urllib.parse.urlparse(self.path).path
-        return req_path not in SENSITIVE_NO_CORS_PATHS
+        return False
 
     def _json(self, code, data):
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        if self._allows_cors():
-            self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(json.dumps(data, ensure_ascii=False).encode("utf-8"))
 
@@ -5828,29 +6691,147 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body.encode("utf-8") if isinstance(body, str) else body)
 
-    def _body(self):
+    def _get_header_values(self, name):
+        headers = getattr(self, "headers", None)
+        if headers is None:
+            return []
+        target = name.lower()
+        if hasattr(headers, "items"):
+            return [
+                value
+                for key, value in headers.items()
+                if isinstance(key, str) and key.lower() == target and value is not None
+            ]
+        if hasattr(headers, "get"):
+            value = headers.get(name)
+            if value is None:
+                value = headers.get(target)
+            return [value] if value is not None else []
+        return []
+
+    def _get_content_length_header(self):
+        values = self._get_header_values("Content-Length")
+        if not values:
+            return None
+        if len(values) > 1:
+            return _INVALID_HEADER
+        return values[0]
+
+    @staticmethod
+    def _parse_origin_authority(raw_origin):
+        if not isinstance(raw_origin, str):
+            return None
+        stripped = raw_origin.strip()
+        if not stripped or stripped.lower() == "null" or any(ch.isspace() for ch in stripped):
+            return None
         try:
-            n = int(self.headers.get("Content-Length", 0))
-        except (TypeError, ValueError):
+            parsed = urllib.parse.urlparse(stripped)
+            port = parsed.port
+        except ValueError:
+            return None
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.netloc
+            or parsed.netloc.endswith(":")
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path
+            or parsed.params
+            or parsed.query
+            or parsed.fragment
+        ):
+            return None
+        default_port = 443 if parsed.scheme == "https" else 80
+        effective_port = default_port if port is None else port
+        if not (1 <= effective_port <= 65535):
+            return None
+        return parsed.scheme, parsed.hostname.lower(), effective_port
+
+    @classmethod
+    def _parse_host_authority(cls, raw_host, scheme):
+        if not isinstance(raw_host, str):
+            return None
+        stripped = raw_host.strip()
+        if not stripped or any(ch.isspace() for ch in stripped) or "/" in stripped or "\\" in stripped:
+            return None
+        parsed_host = cls._parse_origin_authority(f"{scheme}://{stripped}")
+        if parsed_host is None:
+            return None
+        _, hostname, effective_port = parsed_host
+        return hostname, effective_port
+
+    def _check_same_origin_post(self):
+        sec_fetch_sites = self._get_header_values("Sec-Fetch-Site")
+        if sec_fetch_sites:
+            for value in sec_fetch_sites:
+                if not isinstance(value, str) or value.strip().lower() not in (
+                    "same-origin",
+                    "none",
+                ):
+                    self._json(403, {"ok": False, "error": "Cross-origin request rejected"})
+                    return False
+
+        origins = self._get_header_values("Origin")
+        if origins:
+            hosts = self._get_header_values("Host")
+            if len(hosts) != 1 or not isinstance(hosts[0], str) or not hosts[0].strip():
+                self._json(403, {"ok": False, "error": "Cross-origin request rejected"})
+                return False
+            raw_host = hosts[0]
+            for origin in origins:
+                parsed_origin = self._parse_origin_authority(origin)
+                if parsed_origin is None:
+                    self._json(403, {"ok": False, "error": "Cross-origin request rejected"})
+                    return False
+                scheme, origin_host, origin_port = parsed_origin
+                parsed_host = self._parse_host_authority(raw_host, scheme)
+                if parsed_host is None or (origin_host, origin_port) != parsed_host:
+                    self._json(403, {"ok": False, "error": "Cross-origin request rejected"})
+                    return False
+        return True
+
+    def _body(self):
+        content_length = self._get_content_length_header()
+        if content_length is None:
             return {}
-        if n <= 0 or n > 2_097_152:
+        if isinstance(content_length, int) and not isinstance(content_length, bool):
+            n = content_length
+        elif isinstance(content_length, str):
+            stripped = content_length.strip()
+            if stripped == "":
+                return {}
+            if not re.fullmatch(r"[0-9]+", stripped):
+                raise BodyReadError(400, "Invalid Content-Length")
+            n = int(stripped)
+        else:
+            raise BodyReadError(400, "Invalid Content-Length")
+        if n < 0:
+            raise BodyReadError(400, "Invalid Content-Length")
+        if n == 0:
             return {}
+        if n > MAX_JSON_BODY_BYTES:
+            raise BodyReadError(413, "Request body too large")
         raw = self.rfile.read(n)
         try:
-            parsed = json.loads(raw)
-            return parsed if isinstance(parsed, dict) else {}
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            data = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError):
             return {}
+        if not isinstance(data, dict):
+            raise BodyReadError(400, "Request body must be a JSON object")
+        return data
 
     def _strict_json_body(self, *, max_bytes=65536, allow_empty=False):
-        content_length = self.headers.get("Content-Length")
+        content_length = self._get_content_length_header()
+        if content_length is _INVALID_HEADER:
+            raise _StrictBodyError(400, "Content-Length 无效")
         if content_length is None:
             if allow_empty:
                 return {}
             raise _StrictBodyError(400, "Content-Length 无效")
-        if not isinstance(content_length, str) or not re.fullmatch(r"[0-9]+", content_length):
+        if not isinstance(content_length, str) or not re.fullmatch(r"[0-9]+", content_length.strip()):
             raise _StrictBodyError(400, "Content-Length 无效")
-        length = int(content_length)
+        length = int(content_length.strip())
         if length == 0:
             if allow_empty:
                 return {}
@@ -5869,7 +6850,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return body
 
     def _import_body(self):
-        content_length = self.headers.get("Content-Length")
+        content_length = self._get_content_length_header()
         if not isinstance(content_length, str) or not re.fullmatch(
             r"[0-9]+", content_length
         ):
@@ -5891,7 +6872,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return body
 
     def _schedule_body(self):
-        content_length = self.headers.get("Content-Length")
+        content_length = self._get_content_length_header()
         if not isinstance(content_length, str) or not re.fullmatch(
             r"[0-9]+", content_length
         ):
@@ -5927,7 +6908,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _cultivation_body(self):
         """Strict, size-limited JSON body for the cultivation API only."""
-        content_length = self.headers.get("Content-Length")
+        content_length = self._get_content_length_header()
         if content_length is None:
             return {}
         if not isinstance(content_length, str) or not re.fullmatch(
@@ -5978,6 +6959,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     status, payload = blocked
                     self._json(status, payload)
                     return
+            elif mode in ("activity-run", "activity-run-medicine"):
+                blocked = activity_agent_run_gate()
+                if blocked is not None:
+                    status, payload = blocked
+                    self._json(status, payload)
+                    return
+                if body.get("allow_medicine") is True:
+                    mode = "activity-run-medicine"
+                elif "allow_medicine" in body and type(body.get("allow_medicine")) is not bool:
+                    self._json(400, {
+                        "ok": False,
+                        "error": {"code": "invalid_request", "message": "allow_medicine 必须为布尔值"},
+                    })
+                    return
             ok = run_cultivation_bg(mode)
             if ok:
                 self._json(200, {"ok": True, "mode": mode})
@@ -5993,6 +6988,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     },
                 },
             )
+            return
+        if action == "activity-settings":
+            status, payload = activity_agent_dispatch("settings", body)
+            self._json(status, payload)
             return
         status, payload = cultivation_dispatch(action, body)
         self._json(status, payload)
@@ -6063,6 +7062,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         if p == "/" or p == "":
             self._html(200, web_html())
+            return
+
+        if p in ("/fonts/lexend-latin.woff2", "/fonts/jetbrains-mono-latin.woff2"):
+            font_path = _resolve_webui_font(p.rsplit("/", 1)[-1])
+            if font_path is not None and font_path.is_file():
+                data = font_path.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "font/woff2")
+                self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            self.send_error(404)
             return
 
         if p == "/api/config":
@@ -6165,26 +7178,43 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._schedule_error(error)
         elif p == "/api/cultivation":
             status, payload = cultivation_dispatch("payload")
+            if status == 200 and isinstance(payload, dict):
+                qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                include_catalog = (qs.get("include_catalog") or [""])[-1].strip()
+                client_ver = (qs.get("catalog_version") or [""])[-1].strip()
+                out = dict(payload)
+                ver = cultivation_catalog_version(out.get("catalog"))
+                out["catalog_version"] = ver
+                if include_catalog == "0" or (client_ver and client_ver == ver):
+                    out.pop("catalog", None)
+                    out["catalog_omitted"] = True
+                payload = out
+            self._json(status, payload)
+        elif p == "/api/activity-agent":
+            status, payload = activity_agent_dispatch("payload")
             self._json(status, payload)
         elif p.startswith("/api/cultivation/avatar/"):
             op_id = p[len("/api/cultivation/avatar/"):].strip()
             if not CULTIVATION_AVATAR_ID_RE.fullmatch(op_id):
                 self._json(400, {"error": "invalid operator id"})
                 return
-            webp_path = os.path.join(CULTIVATION_AVATAR_DIR, f"{op_id}.webp")
-            if os.path.isfile(webp_path):
-                try:
-                    with open(webp_path, "rb") as fh:
-                        body = fh.read()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "image/webp")
-                    self.send_header("Cache-Control", "public, max-age=604800")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
-                except OSError:
-                    pass
+            for ext, ctype in ((".webp", "image/webp"), (".png", "image/png")):
+                avatar_path = os.path.join(CULTIVATION_AVATAR_DIR, f"{op_id}{ext}")
+                if not os.path.islink(avatar_path) and os.path.isfile(avatar_path):
+                    try:
+                        with open(avatar_path, "rb") as fh:
+                            body = fh.read()
+                        if ext == ".png" and not body.startswith(b"\x89PNG\r\n\x1a\n"):
+                            continue
+                        self.send_response(200)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Cache-Control", "public, max-age=604800")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    except OSError:
+                        pass
             svg = (
                 '<svg xmlns="http://www.w3.org/2000/svg" width="72" height="72" viewBox="0 0 72 72">'
                 '<rect width="72" height="72" rx="12" fill="#2a2d36"/>'
@@ -6199,8 +7229,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(svg)
         elif p == "/api/medicine-plan":
             try:
+                activity_data = prefetch_medicine_activity()
                 with schedule_write_lock:
-                    status, payload = medicine_dispatch("payload")
+                    status, payload = medicine_dispatch(
+                        "payload", activity_data=activity_data
+                    )
                 self._json(status, payload)
             except Exception as error:
                 self._json(500, medicine_error_payload(error, 500))
@@ -6297,6 +7330,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json(404, {"error": "not found"})
 
     def do_POST(self):
+        if not self._check_same_origin_post():
+            return
         p = urllib.parse.urlparse(self.path).path
 
         if p == "/api/cultivation/settings":
@@ -6327,6 +7362,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._cultivation_post("mastery-plan-state")
             return
 
+        if p == "/api/cultivation/mastery-schedule":
+            self._cultivation_post("mastery-schedule")
+            return
+
         if p == "/api/cultivation/mastery-run":
             self._cultivation_post(mode="mastery")
             return
@@ -6337,6 +7376,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         if p in ("/api/cultivation/scan", "/api/cultivation/run"):
             self._cultivation_post(mode="scan" if p.endswith("/scan") else "run")
+            return
+
+        if p == "/api/activity-agent/settings":
+            self._cultivation_post("activity-settings")
+            return
+
+        if p == "/api/activity-agent/run":
+            self._cultivation_post(mode="activity-run")
             return
 
         if self.path == "/api/infrast/schedule/preview":
@@ -6547,8 +7594,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if p == "/api/medicine-plan/settings":
             try:
                 body = self._schedule_body()
+                activity_data = prefetch_medicine_activity()
                 with schedule_write_lock:
-                    status, payload = medicine_dispatch("settings", body)
+                    status, payload = medicine_dispatch(
+                        "settings", body, activity_data=activity_data
+                    )
                 self._json(status, payload)
             except ScheduleError as error:
                 self._schedule_error(error)
@@ -6741,7 +7791,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._json(500, {"ok": False, "error": "打开应用商店详情页失败"})
             return
 
-        body = self._body()
+        try:
+            body = self._body()
+        except BodyReadError as error:
+            self._json(error.status, {"ok": False, "error": error.message})
+            return
 
         if p == "/api/config":
             tasks = body.get("tasks", [])
@@ -6819,6 +7873,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._json(400, {"ok": False, "error": "Invalid action"})
                 return
             task = body.get("task", "daily")
+            if not _validate_run_task_name(task):
+                self._json(400, {"ok": False, "error": "Invalid task"})
+                return
             weekday = body.get("weekday")
             infrast_now = body.get("infrast_now", False)
             if weekday is not None and weekday not in WEEKDAYS:
@@ -6853,20 +7910,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 target_task = running_task
                 pid = target_task.get("pid")
                 target_task["pid"] = None
-
-            if pid:
-                kill_bg_session(pid)
-
-            _, active_pkg, _ = resolve_active_client(CONFIG_DIR)
-            # 通过 ADB 兜底强退明日方舟（动态匹配当前客户端包名）
-            try:
-                subprocess.run(
-                    ["adb", "-s", ADB_ADDR, "shell", "am", "force-stop", active_pkg],
-                    env=get_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5
-                )
-            except Exception:
-                pass
-
+                target_task["active"] = False
+                if "挂机任务被用户手动停止" not in target_task.get("output", ""):
+                    target_task["output"] += "\n\n--- 挂机任务被用户手动停止 ---"
+            _stop_running_task_processes(pid)
             with run_lock:
                 target_task["pid"] = None
                 target_task["active"] = False
@@ -6882,10 +7929,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 cmd = ["adb", "-s", ADB_ADDR, "shell", "monkey", "-p", active_pkg, "-c", "android.intent.category.LAUNCHER", "1"]
             elif action == "stop":
                 cmd = ["adb", "-s", ADB_ADDR, "shell", "am", "force-stop", active_pkg]
-            
+
             if cmd:
                 try:
-                    subprocess.run(cmd, env=get_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    subprocess.run(
+                        cmd,
+                        env=get_env(),
+                        timeout=KILL_SUBPROCESS_TIMEOUT,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
                     self._json(200, {"ok": True})
                 except Exception as e:
                     self._json(200, {"ok": False, "error": str(e)})
@@ -6893,22 +7946,46 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._json(400, {"ok": False, "error": "invalid action"})
 
         elif p == "/api/crontab":
+            if not _raw_crontab_editing_allowed():
+                self._json(403, {"ok": False, "error": "Raw crontab editing disabled"})
+                return
             content = body.get("content", "")
             try:
                 if not isinstance(content, str):
                     raise ScheduleError(
                         "invalid_request", "$.content", "content 必须是字符串"
                     )
+                if "\x00" in content:
+                    raise ScheduleError(
+                        "invalid_request", "$.content", "content 不能包含空字节"
+                    )
+                encoded = content.encode("utf-8")
+                if len(encoded) > MAX_CRONTAB_BYTES:
+                    raise ScheduleError(
+                        "invalid_request", "$.content", "content 超过 64 KiB 限制"
+                    )
                 with schedule_write_lock:
                     recover_schedule_or_raise(CONFIG_DIR)
-                    install_crontab_bytes(content.encode("utf-8"))
+                    install_crontab_bytes(encoded)
                 self._json(200, {"ok": True})
             except Exception as error:
                 self._schedule_error(error)
 
         elif p == "/api/files":
-            which = body.get("file", "profile")
-            content = body.get("content", "")
+            which = body.get("file")
+            if which not in ("profile", "cli"):
+                self._json(400, {"ok": False, "error": "Invalid file"})
+                return
+            content = body.get("content")
+            if not isinstance(content, str):
+                self._json(400, {"ok": False, "error": "Invalid content"})
+                return
+            if tomllib is not None:
+                try:
+                    tomllib.loads(content)
+                except Exception as exc:
+                    self._json(400, {"ok": False, "error": f"Invalid TOML: {exc}"})
+                    return
             target = PROFILE_FILE if which == "profile" else CLI_FILE
             ok = write_file(target, content)
             self._json(200, {"ok": ok})
@@ -6917,11 +7994,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._json(404, {"error": "not found"})
 
     def do_OPTIONS(self):
-        self.send_response(200)
-        if self._allows_cors():
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_response(405)
+        self.send_header("Allow", "GET, POST")
+        self.send_header("Content-Length", "0")
         self.end_headers()
 
 

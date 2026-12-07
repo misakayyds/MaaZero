@@ -83,6 +83,10 @@ function New-FixtureSource {
     Write-LfFile (Join-Path $src "maa-auto-update.sh") ((@('#!/bin/bash', 'echo update') -join "`n") + "`n")
     Write-LfFile (Join-Path $src "maa-webui.py") ((@('#!/usr/bin/env python3', 'PORT = 8088', $webuiPublicBind, 'print(f"start http://0.0.0.0:{PORT}")') -join "`n") + "`n")
     Write-LfFile (Join-Path $src "maa-weekly-editor.js") "// editor`n"
+    Write-LfFile (Join-Path $src "maa-webui.css") ":root { --bg: #0f172a; }`n"
+    $fontsDir = Join-Path $src "fonts"
+    New-Item -ItemType Directory -Force -Path $fontsDir | Out-Null
+    [System.IO.File]::WriteAllBytes((Join-Path $fontsDir "lexend-latin.woff2"), [byte[]](0x77, 0x4F, 0x46, 0x32, 0x00, 0x01, 0x0D, 0x0A, 0x0D, 0xFF, 0x00, 0x42))
     Write-LfFile (Join-Path $src "infrast-operator-requirements.json") "{`"schema`":1}`n"
     Write-LfFile (Join-Path $src "maa-crlf-helper.sh") "#!/bin/bash`necho helper`n"
     Write-LfFile (Join-Path $src "start_webui.sh") ((@('#!/bin/bash', 'pkill -f maa-webui.py') -join "`n") + "`n")
@@ -93,7 +97,7 @@ function New-FixtureSource {
     Write-LfFile (Join-Path $src "maa-run.sh.bak-20260101") "#!/bin/bash`n"
     Write-LfFile (Join-Path $src "__pycache__\maa-webui.cpython-312.pyc") "bytecode"
     Write-LfFile (Join-Path $src "_legacy_flat\maa-run.sh") "#!/bin/bash`nLOCK_FILE=`"/tmp/old.lock`"`n"
-    Write-LfFile (Join-Path $Root "project-files.json") (([ordered]@{ schema = 1; files = @('arknights-apk-update.sh', 'infrast-operator-requirements.json', 'maa-auto-update.sh', 'maa-crlf-helper.sh', 'maa-run.sh', 'maa-webui.py', 'maa-weekly-editor.js') } | ConvertTo-Json -Depth 4) + "`n")
+    Write-LfFile (Join-Path $Root "project-files.json") (([ordered]@{ schema = 1; files = @('arknights-apk-update.sh', 'fonts/lexend-latin.woff2', 'infrast-operator-requirements.json', 'maa-auto-update.sh', 'maa-crlf-helper.sh', 'maa-run.sh', 'maa-webui.css', 'maa-webui.py', 'maa-weekly-editor.js') } | ConvertTo-Json -Depth 4) + "`n")
     return $src
 }
 
@@ -115,7 +119,11 @@ Assert-That (-not (Test-Path -LiteralPath (Join-Path $out1 "project\maa-edit.sh"
 Assert-That (-not (Test-Path -LiteralPath (Join-Path $out1 "project\README.md"))) "非白名单扩展名不得被打包"
 Assert-That (-not (Test-Path -LiteralPath (Join-Path $out1 "project\maa-run.sh.bak-20260101"))) "备份文件不得被打包"
 Assert-That (-not (Test-Path -LiteralPath (Join-Path $out1 "project\__pycache__"))) "__pycache__ 不得被打包"
-Assert-That ((Get-ChildItem -LiteralPath (Join-Path $out1 "project") -Directory).Count -eq 0) "project 目录必须是平的"
+Assert-That (Test-Path -LiteralPath (Join-Path $out1 "project\maa-webui.css")) "构建产物缺少 maa-webui.css"
+Assert-That (Test-Path -LiteralPath (Join-Path $out1 "project\fonts\lexend-latin.woff2")) "构建产物缺少 fonts/lexend-latin.woff2"
+$outDirs = @((Get-ChildItem -LiteralPath (Join-Path $out1 "project") -Directory) | ForEach-Object { $_.Name })
+Assert-That (($outDirs -join ",") -eq "fonts") "project 目录只允许 fonts/ 静态资产子目录，实际: $($outDirs -join ',')"
+Assert-That ((Get-Sha256Hex (Join-Path $out1 "project\fonts\lexend-latin.woff2")) -eq (Get-Sha256Hex (Join-Path $src1 "fonts\lexend-latin.woff2"))) "二进制 .woff2 字体必须逐字节原样保留（禁止 CR/CRLF 改写）"
 
 $webuiOut = Read-Text (Join-Path $out1 "project\maa-webui.py")
 Assert-That ($webuiOut.Contains("PORT = 8089")) "maa-webui.py 端口应改写为 8089"
@@ -176,6 +184,13 @@ $src3b = New-FixtureSource $case3b
 $r = Invoke-Build -Arguments @("-Source", $src3b, "-Out", (Join-Path $case3b "out"))
 Assert-That ($r.ExitCode -ne 0) "孤立 CR 必须让构建失败"
 Assert-That ($r.Output.Contains("BUILD_PROJECT_FAIL")) "失败输出应带 BUILD_PROJECT_FAIL 前缀：$($r.Output)"
+
+$case3c = New-TempCase
+$src3c = New-FixtureSource $case3c
+[System.IO.File]::WriteAllBytes((Join-Path $src3c "fonts\lexend-latin.woff2"), [byte[]](0x4E, 0x4F, 0x54, 0x57, 0x00, 0x01))
+$r = Invoke-Build -Arguments @("-Source", $src3c, "-Out", (Join-Path $case3c "out"))
+Assert-That ($r.ExitCode -ne 0) "无效 wOF2 魔数的字体必须让构建失败"
+Assert-That ($r.Output.Contains("wOF2")) "失败输出应指出 wOF2 魔数校验失败：$($r.Output)"
 
 # --- 4. 凭证必须让构建失败 --------------------------------------------
 $case4 = New-TempCase
@@ -240,8 +255,26 @@ $realWebuiBefore = Get-Sha256Hex $webuiSource
 $r = Invoke-Build -Arguments @("-Source", $realSource, "-Out", $out9, "-Version", "0.0.0-dev")
 Assert-That ($r.ExitCode -eq 0) "内置脚本源应能构建：$($r.Output)"
 if ($r.ExitCode -eq 0) {
-    foreach ($required in @("arknights-apk-update.sh", "maa-run.sh", "maa-auto-update.sh", "maa-webui.py", "maa-task-guard.py", "maa_weekly_plan.py", "infrast-operator-requirements.json")) {
+    foreach ($required in @(
+        "arknights-apk-update.sh",
+        "maa-run.sh",
+        "maa-auto-update.sh",
+        "maa-webui.py",
+        "maa-webui.css",
+        "maa-task-guard.py",
+        "maa_weekly_plan.py",
+        "maa_activity_agent.py",
+        "maa_cultivation_catalog_sync.py",
+        "maa_mastery_scheduler.py",
+        "maa-mastery-scheduler.py",
+        "infrast-operator-requirements.json",
+        "fonts\jetbrains-mono-latin.woff2",
+        "fonts\lexend-latin.woff2"
+    )) {
         Assert-That (Test-Path -LiteralPath (Join-Path $out9 "project\$required")) "内置源构建缺少 $required"
+    }
+    foreach ($fontRel in @("fonts\jetbrains-mono-latin.woff2", "fonts\lexend-latin.woff2")) {
+        Assert-That ((Get-Sha256Hex (Join-Path $out9 "project\$fontRel")) -eq (Get-Sha256Hex (Join-Path $realSource $fontRel))) "内置字体 $fontRel 必须逐字节原样发布"
     }
     foreach ($forbidden in @("start_webui.sh", "ssh_watchdog.sh", "ssh_watchdog_worker.sh", "tg.txt", "maa-run.sh.bak-20260101", "README.md")) {
         Assert-That (-not (Test-Path -LiteralPath (Join-Path $out9 "project\$forbidden"))) "内置源构建不应包含 $forbidden"

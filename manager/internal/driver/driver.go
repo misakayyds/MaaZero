@@ -198,12 +198,18 @@ func (d *Driver) Activate(ctx context.Context, bundleDir string) error {
 		}
 	}
 
-	// 3. Seed default user configuration files if absent and prepare host runtime
+	// 3. Seed default user configuration files if absent, sync Fast Mastery cron.d, and prepare host runtime
 	if err := seedDefaultConfigs(d.cfg.DataRoot); err != nil {
 		_ = unmountLIFO(d.mounter, d.mountStack)
 		d.mountStack = nil
 		d.activeDir = ""
 		return fmt.Errorf("seed default configs: %w", err)
+	}
+	if err := syncMasterySchedulerCron(d.cfg.RootfsPath, bundleDir); err != nil {
+		_ = unmountLIFO(d.mounter, d.mountStack)
+		d.mountStack = nil
+		d.activeDir = ""
+		return fmt.Errorf("sync mastery scheduler cron: %w", err)
 	}
 	if d.realHost {
 		if err := prepareHostRuntime(ctx, d.cfg); err != nil {

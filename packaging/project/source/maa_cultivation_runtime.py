@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import itertools
 import json
 import os
 import re
@@ -79,6 +80,7 @@ RUNNER_SCRIPT = Path(
 )
 SCAN_TASK_NAME = "cultivation-scan"
 MASTERY_TASK_NAME = "cultivation-mastery"
+MASTERY_FAST_TASK_NAME = "cultivation-mastery-fast"
 ELITE_TASK_NAME = "cultivation-elite"
 PROFESSION_TO_OPER_ROLE = {
     "PIONEER": "Pioneer",
@@ -129,6 +131,10 @@ OPERATOR_STATE_NAME = "operator-box-state.json"
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 USE_MEDICINE_RE = re.compile(r"(?:^|\s)Use\s+(\d+)\s+(?:expiring\s+)?medicine\b")
 DEPOT_MARKER = "Depot: "
+CALLBACK_ECHO_START_RE = re.compile(r"\b(OperBox|Depot):\s*(?=\{)")
+_JSON_STR_END_RE = re.compile(r'["\\]')
+_JSON_OBJ_TOKEN_RE = re.compile(r'["{}]')
+_CALLBACK_ECHO_MAX_BYTES = 5 * 1024 * 1024
 OPER_PROGRESS_MARKERS = (
     "Assistant::append_callback | SubTaskExtraInfo ",
     "SubTaskExtraInfo, details: ",
@@ -181,22 +187,56 @@ STARTUP_TASK: dict[str, Any] = {
 }
 DEPOT_TASK: dict[str, Any] = {"name": "仓库扫描", "type": "Depot"}
 OPERBOX_TASK: dict[str, Any] = {"name": "干员扫描", "type": "OperBox"}
+INFRAST_TRAINING_PROBE_TASK: dict[str, Any] = {
+    "name": "训练室计时探针",
+    "type": "Infrast",
+    "params": {
+        "mode": 0,
+        "facility": ["Training"],
+        "drones": "_NotUse",
+        "continue_training": False,
+        "replenish": False,
+    },
+}
+CLOSEDOWN_TASK: dict[str, Any] = {
+    "name": "关闭游戏",
+    "type": "CloseDown",
+    "params": {"client_type": "Official"},
+}
 
 
-def startup_task_for_config(config_dir: Path | None = None) -> dict[str, Any]:
-    client_type = "Official"
+def _active_client_type_for_config(config_dir: Path | None = None) -> str:
     if config_dir is not None:
         try:
             ctrl = load_sibling("maa_schedule_control")
             resolved = ctrl.resolve_active_client(config_dir)
             if isinstance(resolved, tuple) and resolved and isinstance(resolved[0], str):
-                client_type = resolved[0]
+                return resolved[0]
         except Exception:
-            client_type = "Official"
+            pass
+    return "Official"
+
+
+def startup_task_for_config(
+    config_dir: Path | None = None,
+    *,
+    start_game_enabled: bool = True,
+    name: str = "开始唤醒",
+) -> dict[str, Any]:
+    client_type = _active_client_type_for_config(config_dir)
     return {
-        "name": "开始唤醒",
+        "name": name,
         "type": "StartUp",
-        "params": {"client_type": client_type, "start_game_enabled": True},
+        "params": {"client_type": client_type, "start_game_enabled": bool(start_game_enabled)},
+    }
+
+
+def closedown_task_for_config(config_dir: Path | None = None) -> dict[str, Any]:
+    client_type = _active_client_type_for_config(config_dir)
+    return {
+        "name": "关闭游戏",
+        "type": "CloseDown",
+        "params": {"client_type": client_type},
     }
 
 # runtime 生成的 Fight 必须显式关掉药/石，防止从原任务泄漏。
@@ -400,10 +440,51 @@ def extract_oper_progress_callbacks(
     return _extract_oper_progress_from_text(output)
 
 
+def _owned_operator_elites(payload: Mapping[str, Any]) -> dict[str, int]:
+    """从新鲜干员快照提取 {operator_id: elite}；快照不可用或过期时返回空 dict（不门禁）。"""
+
+    if not isinstance(payload, Mapping):
+        return {}
+    snapshot_status = payload.get("snapshot_status")
+    op_status = (
+        snapshot_status.get("operators")
+        if isinstance(snapshot_status, Mapping)
+        else None
+    )
+    if (
+        not isinstance(op_status, Mapping)
+        or op_status.get("available") is not True
+        or op_status.get("stale") is True
+    ):
+        return {}
+    snapshot = payload.get("operator_snapshot")
+    own_opers = snapshot.get("own_opers") if isinstance(snapshot, Mapping) else None
+    if not isinstance(own_opers, list):
+        return {}
+    elites: dict[str, int] = {}
+    for op in own_opers:
+        if not isinstance(op, Mapping):
+            continue
+        op_id = str(op.get("id") or "").strip()
+        elite = op.get("elite")
+        if op_id and type(elite) is int and elite >= 0:
+            elites[op_id] = elite
+    return elites
+
+
 def oper_progress_task_from_state(
-    state: Mapping[str, Any], *, require_enabled: bool = False
+    state: Mapping[str, Any],
+    *,
+    require_enabled: bool = False,
+    operator_elites: Mapping[str, int] | None = None,
+    promoting_to_e2: Sequence[Any] | set[Any] | None = None,
+    deferred_out: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
-    """从 state['mastery'] 组装 MaaCore OperProgress 任务；无有效待执行项时返回 None。"""
+    """从 state['mastery'] 组装 MaaCore OperProgress 任务；无有效待执行项时返回 None。
+
+    当提供新鲜 ``operator_elites`` 时，若干员当前 ``elite < 2`` 且本轮没有将其晋升至精英 2 的
+    ``promoting_to_e2`` 计划，则跳过该干员的普通技能升 7 与专精下发，避免精 0/精 1 空跑报错或提前抢料。
+    """
 
     mastery = state.get("mastery")
     if not isinstance(mastery, Mapping):
@@ -413,6 +494,7 @@ def oper_progress_task_from_state(
     raw_plans = mastery.get("plans")
     if not isinstance(raw_plans, list):
         return None
+    promoting_keys: set[Any] = set(promoting_to_e2 or ())
     task_plans: list[dict[str, Any]] = []
     for item in raw_plans:
         if not isinstance(item, Mapping):
@@ -421,6 +503,7 @@ def oper_progress_task_from_state(
             continue
         role = str(item.get("role") or "").strip()
         name = str(item.get("operator_name") or "").strip()
+        op_id = str(item.get("operator_id") or "").strip()
         targets = item.get("skill_mastery")
         current = item.get("current_mastery") or [0, 0, 0]
         if (
@@ -443,6 +526,15 @@ def oper_progress_task_from_state(
         ]
         if all(v == 0 for v in effective):
             continue
+        if isinstance(operator_elites, Mapping) and op_id in operator_elites:
+            cur_elite = operator_elites[op_id]
+            if type(cur_elite) is int and cur_elite < 2:
+                if (role, name) not in promoting_keys and op_id not in promoting_keys:
+                    if isinstance(deferred_out, list):
+                        deferred_out.append(
+                            {"operator_id": op_id, "name": name, "role": role, "elite": cur_elite}
+                        )
+                    continue
         need_skill_7 = bool(
             item.get("auto_skill_level_7", True)
             and not item.get("skill_level_7_verified", False)
@@ -596,6 +688,23 @@ def output_reports_fight_error(text: str) -> bool:
 
     cleaned = strip_ansi(text or "")
     return "Fight Error" in cleaned or "Fight Stopped" in cleaned
+
+
+def output_reports_operbox_failure(text: str, core_log: str = "") -> bool:
+    """日志中是否出现 OperBox 任务失败（OperBox Error / Stopped / [干员扫描] Error 等）。"""
+
+    try:
+        module = load_sibling("maa_operator_box")
+    except Exception:
+        cleaned = strip_ansi(text or "")
+        return bool(
+            re.search(r"(?<!\w)OperBox[ \t]+Error\b", cleaned)
+            or re.search(
+                r"\[(?:干员扫描|OperBox)\][^\r\n]*?\b(?:Error|Stopped|Unfinished)\b",
+                cleaned,
+            )
+        )
+    return bool(module.output_reports_operbox_failure(text or "", core_log or ""))
 
 
 def settlement_count(text: str) -> int:
@@ -1217,6 +1326,166 @@ def posix_popen_kwargs() -> dict[str, Any]:
     return {"start_new_session": True} if os.name == "posix" else {}
 
 
+class _CallbackEchoFilter:
+    """过滤实时回显到 stdout 的大体积 OperBox/Depot 回调，保留内部原始 buffer 不变。"""
+
+    def __init__(
+        self,
+        write: Callable[[str], Any],
+        flush: Callable[[], Any] | None = None,
+        *,
+        max_bytes: int = _CALLBACK_ECHO_MAX_BYTES,
+    ) -> None:
+        self._write = write
+        self._flush_cb = flush
+        self._max_bytes = max(1, int(max_bytes))
+        self._reset()
+
+    def _reset(self) -> None:
+        self._kind: str | None = None
+        self._raw_lines: list[str] = []
+        self._json_chunks: list[str] = []
+        self._buffered_bytes: int = 0
+        self._depth: int = 0
+        self._in_string: bool = False
+        self._escape: bool = False
+
+    def _emit(self, text: str) -> None:
+        if not text:
+            return
+        self._write(text)
+        if self._flush_cb is not None:
+            self._flush_cb()
+
+    def _flush_raw(self) -> None:
+        if not self._raw_lines:
+            self._reset()
+            return
+        buffered = "".join(self._raw_lines)
+        self._reset()
+        self._emit(buffered)
+
+    def _scan_braces(self, text: str) -> int | None:
+        pos = 0
+        length = len(text)
+        if self._escape:
+            if not text:
+                return None
+            self._escape = False
+            pos = 1
+        while pos < length:
+            if self._in_string:
+                match = _JSON_STR_END_RE.search(text, pos)
+                if match is None:
+                    return None
+                if match.group(0) == "\\":
+                    next_pos = match.end() + 1
+                    if next_pos > length:
+                        self._escape = True
+                        return None
+                    pos = next_pos
+                else:
+                    self._in_string = False
+                    pos = match.end()
+            else:
+                match = _JSON_OBJ_TOKEN_RE.search(text, pos)
+                if match is None:
+                    return None
+                token = match.group(0)
+                pos = match.end()
+                if token == '"':
+                    self._in_string = True
+                elif token == "{":
+                    self._depth += 1
+                else:
+                    self._depth -= 1
+                    if self._depth <= 0:
+                        return pos
+        return None
+
+    @staticmethod
+    def _format_summary(kind: str, obj: Mapping[str, Any]) -> str:
+        details = obj.get("details")
+        payload = details if isinstance(details, Mapping) else obj
+        if not payload.get("done"):
+            return ""
+        if kind == "OperBox":
+            all_opers = payload.get("all_opers")
+            if all_opers is None:
+                all_opers = payload.get("all_oper")
+            own_opers = payload.get("own_opers")
+            all_count = len(all_opers) if isinstance(all_opers, list) else 0
+            own_count = len(own_opers) if isinstance(own_opers, list) else 0
+            return f"[CULTIVATION_CALLBACK] OperBox done=true all={all_count} own={own_count}\n"
+        raw_data = payload.get("data")
+        if isinstance(raw_data, str):
+            try:
+                raw_data = json.loads(raw_data)
+            except json.JSONDecodeError:
+                raw_data = {}
+        items = raw_data if isinstance(raw_data, Mapping) else {}
+        lmd_val = items.get("4001")
+        lmd_text = (
+            str(lmd_val)
+            if isinstance(lmd_val, int) and not isinstance(lmd_val, bool)
+            else "na"
+        )
+        return f"[CULTIVATION_CALLBACK] Depot done=true items={len(items)} lmd={lmd_text}\n"
+
+    def _consume_json_segment(self, segment: str) -> None:
+        if self._buffered_bytes > self._max_bytes:
+            self._flush_raw()
+            return
+        end_idx = self._scan_braces(segment)
+        if end_idx is None:
+            self._json_chunks.append(segment)
+            return
+
+        self._json_chunks.append(segment[:end_idx])
+        trailing = segment[end_idx:]
+        kind = self._kind or ""
+        raw_json = "".join(self._json_chunks)
+        try:
+            parsed = json.loads(raw_json)
+        except json.JSONDecodeError:
+            self._flush_raw()
+            return
+        if not isinstance(parsed, Mapping):
+            self._flush_raw()
+            return
+
+        summary = self._format_summary(kind, parsed)
+        self._reset()
+        if summary:
+            self._emit(summary)
+        if trailing.strip():
+            self.feed(trailing)
+
+    def feed(self, line: str) -> None:
+        if not line:
+            return
+        if self._kind is None:
+            cleaned = strip_ansi(line)
+            match = CALLBACK_ECHO_START_RE.search(cleaned)
+            if match is None:
+                self._emit(line)
+                return
+            self._kind = match.group(1)
+            self._raw_lines = [line]
+            self._buffered_bytes = len(line.encode("utf-8", errors="replace"))
+            self._consume_json_segment(cleaned[match.end():])
+            return
+
+        self._raw_lines.append(line)
+        self._buffered_bytes += len(line.encode("utf-8", errors="replace"))
+        self._consume_json_segment(strip_ansi(line))
+
+    def flush(self) -> None:
+        """在 EOF 或异常退出时安全刷出未闭合缓冲，避免截断回调静默丢失。"""
+        if self._kind is not None or self._raw_lines:
+            self._flush_raw()
+
+
 class MaaCliRunner:
     """写临时任务文件并执行 maa run <name> --batch，实时回显原始输出。"""
 
@@ -1286,13 +1555,22 @@ class MaaCliRunner:
             **posix_popen_kwargs(),
         )
         self.process_holder["pid"] = process.pid
+        echo_filter = _CallbackEchoFilter(sys.stdout.write, sys.stdout.flush)
         try:
             assert process.stdout is not None
             for line in process.stdout:
                 buffer.append(line)
-                sys.stdout.write(line)
-                sys.stdout.flush()
+                echo_filter.feed(line)
         finally:
+            try:
+                echo_filter.flush()
+            except OSError:
+                pass
+            if process.stdout is not None:
+                try:
+                    process.stdout.close()
+                except OSError:
+                    pass
             self.process_holder.pop("pid", None)
             exit_code = process.wait()
         print(f"[CULTIVATION_PHASE] child_exit={exit_code} settlements={settlement_count(''.join(buffer))}", flush=True)
@@ -1310,10 +1588,20 @@ class RunnerScript:
         self.script = Path(script)
         self.process_holder = process_holder if process_holder is not None else {}
 
-    def run(self, task_name: str, extra_args: Sequence[str] = ()) -> RunResult:
+    def run(
+        self,
+        task_name: str,
+        extra_args: Sequence[str] = (),
+        *,
+        env_extra: Mapping[str, str] | None = None,
+    ) -> RunResult:
         command = ["/bin/bash", str(self.script), task_name, *extra_args]
         buffer: list[str] = []
         started_ns = time.time_ns()
+        env = None
+        if env_extra:
+            env = dict(os.environ)
+            env.update(env_extra)
         process = subprocess.Popen(
             command,
             stdout=subprocess.PIPE,
@@ -1322,6 +1610,7 @@ class RunnerScript:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            env=env,
             **posix_popen_kwargs(),
         )
         self.process_holder["pid"] = process.pid
@@ -1445,6 +1734,7 @@ class CultivationRuntime:
         asst_log_path: Path | None = None,
         activity_file: Path | None = None,
         item_file: Path | None = None,
+        resource_dir: Path | None = None,
         started_at: str | datetime | None = None,
     ) -> None:
         self.config_dir = Path(config_dir)
@@ -1476,6 +1766,11 @@ class CultivationRuntime:
             item_file
             or os.environ.get("MAA_ITEM_FILE")
             or DEFAULT_ITEM_FILE
+        )
+        self.resource_dir = Path(
+            resource_dir
+            or os.environ.get("MAA_RESOURCE_DIR")
+            or self.item_file.parent
         )
         self._maa_runner = maa_runner
         if self._maa_runner is None:
@@ -1718,11 +2013,13 @@ class CultivationRuntime:
         except StartupFailure as error:
             self._log(f"StartUp 失败，立即停止且不重跑: {error}")
             self._service.set_runtime(self.config_dir, "failed", "startup_failed")
+            self._reset_activity_agent_if_running("failed", "StartUp 失败中止")
             return EXIT_STARTUP_FAILED
         except Exception as error:
             detail = str(error).strip().replace("\n", " ")[:200]
             self._log(f"培养编排异常中止，不触发备用关卡: {type(error).__name__}: {detail}")
             self._service.set_runtime(self.config_dir, "failed", f"error:{type(error).__name__}")
+            self._reset_activity_agent_if_running("failed", f"运行异常中止: {type(error).__name__}")
             return EXIT_FAILED
 
     def _execute_tasks(
@@ -1801,6 +2098,7 @@ class CultivationRuntime:
                 result.output,
                 started_ns=result.started_ns,
                 mark_stale_on_failure=True,
+                exit_code=result.exit_code,
             )
             return self._run_tail(document, tail, fallback=None, force_failure=True)
         self._service.save_inventory(self.config_dir, inventory)
@@ -1808,20 +2106,27 @@ class CultivationRuntime:
 
         # 开始刷取前必须同时拿到 Depot 与 OperBox：仅凭旧 goal 练度可能已被手动升级改过。
         if not self._persist_operbox(
-            result.output, started_ns=result.started_ns, mark_stale_on_failure=True
+            result.output,
+            started_ns=result.started_ns,
+            mark_stale_on_failure=True,
+            exit_code=result.exit_code,
         ):
             self._log("WARN 前置段 OperBox 快照不完整，本轮不刷取培养材料")
             self._service.set_runtime(
                 self.config_dir, "idle", "前置 OperBox 不完整：本轮不刷取培养材料"
             )
             return self._run_tail(document, tail, fallback=None, force_failure=True)
+        reconcile_failed = False
         try:
             self._reconcile_snapshot(strict=True, fresh_inventory=inventory)
         except CultivationError as error:
+            reconcile_failed = True
             self._log(f"WARN {error}，本轮不刷取培养材料")
-            return self._run_tail(document, tail, fallback=None, force_failure=True)
-        # 复核可能把目标标记为已完成：先发本轮新达标/齐料提醒，再进入刷取或兜底。
-        self._deliver_notifications()
+            if not self._is_activity_agent_active():
+                return self._run_tail(document, tail, fallback=None, force_failure=True)
+        if not reconcile_failed:
+            # 复核可能把目标标记为已完成：先发本轮新达标/齐料提醒，再进入刷取或兜底。
+            self._deliver_notifications()
 
         latest_payload = self._payload()
         settings = dict(latest_payload.get("settings") or settings)
@@ -1852,6 +2157,41 @@ class CultivationRuntime:
 
         final_exit_code = EXIT_FAILED
         try:
+            act_state = self._run_activity_agent_if_needed(
+                document,
+                inventory,
+                medicine_mode=medicine_mode,
+                expiring_quota=expiring_quota,
+            )
+            expiring_quota = act_state["remaining_expiring_quota"]
+            if reconcile_failed or act_state.get("degraded"):
+                final_exit_code = self._run_tail(document, tail, fallback=None, force_failure=True)
+                return final_exit_code
+            force_takeover = os.environ.get("MAA_ACTIVITY_AGENT_FORCE_TAKEOVER") == "1"
+            is_standalone_act_run = bool(
+                task_file is not None and "activity-agent-run" in task_file.name
+            )
+            if act_state.get("stop_after_activity") or (
+                force_takeover and settings.get("enabled") is not True
+            ):
+                tail_fallback = (
+                    dict(original_fight)
+                    if (
+                        not act_state.get("stop_after_activity")
+                        and force_takeover
+                        and settings.get("enabled") is not True
+                        and not is_standalone_act_run
+                    )
+                    else None
+                )
+                self._log(
+                    f"活动自动代理阶段结束（{act_state.get('reason', 'done')}），直接进入收尾"
+                )
+                final_exit_code = self._run_tail(
+                    document, tail, fallback=tail_fallback, force_failure=False
+                )
+                return final_exit_code
+
             pre_state = self._run_pre_activity_if_needed(
                 document,
                 inventory,
@@ -1861,6 +2201,8 @@ class CultivationRuntime:
                 weekly_ctx=weekly_ctx,
             )
             expiring_quota = pre_state["remaining_expiring_quota"]
+            combined_blocked = [*(act_state.get("blocked") or []), *(pre_state.get("blocked") or [])]
+            combined_battles = int(act_state.get("battles") or 0) + int(pre_state.get("battles") or 0)
             if pre_state.get("degraded"):
                 final_exit_code = self._run_tail(document, tail, fallback=None, force_failure=True)
                 return final_exit_code
@@ -1877,9 +2219,9 @@ class CultivationRuntime:
                         {
                             "reason": "no_farmable_gap",
                             "batches": 1,
-                            "battles": int(pre_state.get("battles") or 0),
+                            "battles": combined_battles,
                             "max_battles": self.limits.max_total_battles,
-                            "blocked": pre_state.get("blocked") or [],
+                            "blocked": combined_blocked,
                             "disabled": False,
                             "degraded": False,
                             "remaining_expiring_quota": expiring_quota,
@@ -1904,8 +2246,8 @@ class CultivationRuntime:
                 inventory,
                 medicine_mode=medicine_mode,
                 expiring_quota=expiring_quota,
-                initial_blocked=pre_state.get("blocked") or [],
-                initial_battles=int(pre_state.get("battles") or 0),
+                initial_blocked=combined_blocked,
+                initial_battles=combined_battles,
             )
             refreshed_settings = dict((self._payload().get("settings") or settings))
             fallback = self._fallback_task(
@@ -1922,6 +2264,8 @@ class CultivationRuntime:
         finally:
             if claimed_drain_started_at is not None:
                 self._finish_medicine_drain(claimed_drain_started_at, final_exit_code)
+            elif medicine_mode != "strict_none" or os.environ.get("MAA_ACTIVITY_CLEAR_MEDICINE") == "1":
+                self._sync_medicine_evidence_after_run(run_started_at, final_exit_code)
 
     def _now_cn(self) -> datetime:
         cn_tz = timezone(timedelta(hours=GAME_DAY_OFFSET_HOURS))
@@ -1957,14 +2301,7 @@ class CultivationRuntime:
                     activity_data = loaded
         except Exception:
             activity_data = {}
-        client_type = "Official"
-        try:
-            ctrl = load_sibling("maa_schedule_control")
-            resolved = ctrl.resolve_active_client(self.config_dir)
-            if isinstance(resolved, tuple) and resolved and isinstance(resolved[0], str):
-                client_type = resolved[0]
-        except Exception:
-            client_type = "Official"
+        client_type = _active_client_type_for_config(self.config_dir)
         parser = getattr(self._service_module, "_parse_side_story_stages", None)
         if callable(parser):
             try:
@@ -2122,6 +2459,647 @@ class CultivationRuntime:
             )
         except Exception as error:
             self._log(f"WARN 临期清药账本内部收尾失败: {type(error).__name__}")
+
+    def _sync_medicine_evidence_after_run(
+        self, started_at: str | datetime, exit_code: int
+    ) -> None:
+        """Persist fresh TRC observations or deduct blind potion usage via med_service.finish."""
+        try:
+            med_service = load_sibling("maa_medicine_service")
+            read_fn = getattr(med_service, "read_json", None)
+            if callable(read_fn):
+                cached = read_fn(self.config_dir / "medicine-evidence.json")
+                if (
+                    isinstance(cached, dict)
+                    and cached.get("attempt_started_at")
+                    and not read_fn(self.config_dir / "medicine-attempt.json")
+                ):
+                    return
+            self._finish_medicine_drain(started_at, exit_code)
+        except Exception as error:
+            self._log(f"WARN 理智药期限证据收尾同步失败: {type(error).__name__}")
+
+    def _is_activity_agent_active(self) -> bool:
+        if os.environ.get("MAA_ACTIVITY_AGENT_FORCE_TAKEOVER") == "1":
+            return True
+        try:
+            agent = load_sibling("maa_activity_agent")
+            st = agent.load_state(self.config_dir)
+            return bool((st.get("settings") or {}).get("enabled"))
+        except Exception:
+            return False
+
+    def _reset_activity_agent_if_running(self, status: str, message: str) -> None:
+        try:
+            agent = load_sibling("maa_activity_agent")
+            st = agent.load_state(self.config_dir)
+            if ((st.get("runtime") or {}).get("status")) == "running":
+                agent.set_runtime_status(self.config_dir, status, message)
+        except Exception:
+            pass
+
+    def _recover_screen_after_copilot(self, document: Mapping[str, Any]) -> None:
+        dismiss_modal_task = {
+            "name": "关闭理智弹窗",
+            "type": "Custom",
+            "params": {"task_names": ["ActivityAgent@DismissModal", "Stop"]},
+        }
+        recover_task = startup_task_for_config(
+            self.config_dir, start_game_enabled=False, name="界面恢复"
+        )
+        res_rec = self._maa_runner.run(
+            [dismiss_modal_task, recover_task],
+            name_prefix="activity-screen-recover",
+            document=document,
+        )
+        if output_reports_startup_failure(res_rec.output):
+            raise StartupFailure("活动开荒后界面恢复检测到 StartUp 失败")
+
+    def _run_activity_agent_if_needed(
+        self,
+        document: Mapping[str, Any],
+        inventory: dict[str, int],
+        *,
+        medicine_mode: str,
+        expiring_quota: int,
+    ) -> dict[str, Any]:
+        remaining_exp = max(0, int(expiring_quota))
+        default_ret = {
+            "remaining_expiring_quota": remaining_exp,
+            "blocked": [],
+            "battles": 0,
+            "degraded": False,
+            "stop_after_activity": False,
+            "reason": "not_enabled",
+        }
+        try:
+            agent = load_sibling("maa_activity_agent")
+        except Exception:
+            return default_ret
+
+        payload = self._payload()
+        catalog = payload.get("catalog") or {}
+        force_takeover = os.environ.get("MAA_ACTIVITY_AGENT_FORCE_TAKEOVER") == "1"
+        force_clear_med = os.environ.get("MAA_ACTIVITY_CLEAR_MEDICINE") == "1"
+        try:
+            plan = agent.evaluate_event_plan(
+                config_dir=self.config_dir,
+                catalog=catalog,
+                inventory_items=inventory,
+                inventory_verified=True,
+                resource_dir=self.resource_dir,
+                activity_file=self.activity_file,
+                now=self._now_cn(),
+            )
+        except Exception as error:
+            self._log(f"WARN 活动自动代理评估跳过: {type(error).__name__}: {error}")
+            return default_ret
+
+        ag_settings = plan.get("settings") or {}
+        if not ag_settings.get("enabled") and not force_takeover:
+            return default_ret
+        ev = plan.get("active_event")
+        dec = plan.get("decision") or {}
+        if not isinstance(ev, Mapping):
+            return {**default_ret, "reason": "no_active_event"}
+        agent.flush_pending_notifications(self.config_dir, ev, sender=self._sender)
+        if ev.get("shop_budget_met"):
+            self._log(
+                f"活动自动代理：〈{ev.get('name')}〉搬店理智已达标（{ev.get('spent_sanity')}/{ev.get('target_sanity')}），本轮直接交还培养/常驻"
+            )
+            return {**default_ret, "reason": "budget_met"}
+        if dec.get("action") == "entry_keyword_missing":
+            self._log(f"WARN {dec.get('reason')}")
+            return {**default_ret, "reason": "entry_keyword_missing"}
+
+        blocked_stages: list[str] = []
+        battles_used = 0
+
+        # 1) Auto-clear all eligible ordinary-chapter stages (TR + 1..8/9/10) before settling into farming.
+        needed_uncleared = list(dec.get("needed_clear_stages") or [])
+        if (
+            dec.get("action") == "clear_then_farm"
+            and ag_settings.get("auto_clear", True)
+            and needed_uncleared
+        ):
+            owned = agent.load_owned_operators(self.config_dir)
+            if not owned:
+                self._log("WARN 活动自动开荒：干员快照为空，无法校验零助战作业，跳过自动首通")
+            else:
+                pending_retry_stage = ""
+                retried_stages_this_run: set[str] = set()
+                max_clear_rounds = max(2, len(needed_uncleared) + 2)
+                for _clear_round in range(max_clear_rounds):
+                    cur_now = self._now_cn()
+                    cur_gday = agent._game_day_cn(cur_now)
+                    excluded_cids = set(ev.get("failed_copilot_ids") or [])
+                    try:
+                        match_res = agent.match_event_copilots(
+                            ev,
+                            owned,
+                            needed_stages=needed_uncleared,
+                            exclude_copilot_ids=excluded_cids,
+                            config_dir=self.config_dir,
+                        )
+                    except TypeError:
+                        match_res = agent.match_event_copilots(
+                            ev,
+                            owned,
+                            needed_stages=needed_uncleared,
+                            exclude_copilot_ids=excluded_cids,
+                        )
+                    matched_map = match_res.get("matched") or {}
+                    net_err_stages = set(match_res.get("network_error_stages") or [])
+                    contiguous: list[dict[str, Any]] = []
+                    first_unmatched = ""
+                    for s in needed_uncleared:
+                        scode = str(s.get("code") or "")
+                        if scode in matched_map:
+                            contiguous.append(matched_map[scode])
+                        else:
+                            first_unmatched = scode
+                            self._log(f"WARN 活动关卡 {scode} 暂未找到 100% 自持干员作业，将在前序通关后停下")
+                            break
+
+                    if not contiguous:
+                        target_unmatched = pending_retry_stage or first_unmatched
+                        is_net_err = bool(
+                            match_res.get("network_error")
+                            or (target_unmatched and target_unmatched in net_err_stages)
+                        )
+                        if pending_retry_stage and not is_net_err:
+                            agent.record_event_progress(
+                                self.config_dir,
+                                ev,
+                                run_id=f"activity-backup-exhausted-{pending_retry_stage}-{cur_gday}#{self._instance_id}",
+                                failed_stage=pending_retry_stage,
+                                record_clear_day_failure=True,
+                                fail_reason="主作业未满三星且无其他全自持备选作业",
+                                now=cur_now,
+                                sender=self._sender,
+                            )
+                        elif first_unmatched and not is_net_err:
+                            agent.record_event_progress(
+                                self.config_dir,
+                                ev,
+                                run_id=f"activity-no-guide-{first_unmatched}-{cur_gday}#{self._instance_id}",
+                                failed_stage=first_unmatched,
+                                record_clear_day_failure=True,
+                                fail_reason="PRTS 暂无 100% 自持干员零助战作业",
+                                now=cur_now,
+                                sender=self._sender,
+                            )
+                        break
+
+                    # IMPORTANT: Never pass `use_sanity_potion=True` to MaaCore CopilotTask under
+                    # `expire_only` because CopilotTask.cpp hardcodes count=999999, expire_days=0!
+                    use_clear_med = bool(
+                        force_clear_med
+                        or ag_settings.get("allow_clear_medicine")
+                        or medicine_mode == "cultivation_all"
+                    )
+                    retry_with_backup = False
+                    aborted_clear_loop = False
+                    pending_retry_stage = ""
+
+                    # Execute contiguous stages in exact prerequisite order grouped by tutorial vs combat
+                    # (e.g. TR-1 -> XX-1..4 -> TR-2 -> XX-5..8) so mid-chapter TR-2 never runs before XX-1.
+                    for is_tr_chunk, grp_iter in itertools.groupby(
+                        contiguous, key=lambda e: e.get("kind") == "tutorial"
+                    ):
+                        chunk = list(grp_iter)
+                        if not chunk:
+                            continue
+                        if is_tr_chunk:
+                            self._log(
+                                f"活动自动开荒（教学关 2 星放行模式）：{[e['stage'] for e in chunk]}"
+                            )
+                            agent.set_runtime_status(
+                                self.config_dir,
+                                "running",
+                                f"正在推进教学关 {', '.join(e['stage'] for e in chunk)}",
+                            )
+                            tr_tasks = agent.build_copilot_phase_tasks(
+                                str(ev["prefix"]), chunk, use_sanity_potion=False
+                            )
+                            res_tr = self._maa_runner.run(
+                                tr_tasks,
+                                name_prefix="activity-clear-tr",
+                                document=document,
+                                env_extra={"MAA_ACTIVITY_TR_BYPASS": "1"},
+                            )
+                            if output_reports_startup_failure(res_tr.output):
+                                raise StartupFailure("活动教学关阶段检测到 StartUp 失败")
+                            tr_core = self._read_fresh_core_log(res_tr.started_ns)
+                            parsed_tr = agent.parse_copilot_clear_output(
+                                res_tr.output,
+                                tr_core,
+                                chunk,
+                                is_tutorial_bypass=True,
+                                exit_code=res_tr.exit_code,
+                            )
+                            if parsed_tr.get("navigation_failed"):
+                                self._log("WARN 活动教学关进图导航未就绪，不拉黑作业且不计熔断，本轮暂停开荒")
+                                self._recover_screen_after_copilot(document)
+                                aborted_clear_loop = True
+                                break
+                            failed_tr_st = str(parsed_tr["failed_stage"] or "")
+                            failed_tr_cid = next(
+                                (
+                                    str(e.get("copilot_id") or "")
+                                    for e in chunk
+                                    if e.get("stage") == failed_tr_st
+                                ),
+                                "",
+                            )
+                            already_retried_tr = bool(failed_tr_st and failed_tr_st in retried_stages_this_run)
+                            will_retry_tr = bool(
+                                failed_tr_st and (not already_retried_tr) and failed_tr_cid
+                            )
+                            agent.record_event_progress(
+                                self.config_dir,
+                                ev,
+                                run_id=f"{res_tr.name}#{self._instance_id}",
+                                added_sanity=0,
+                                newly_cleared=parsed_tr["cleared_stages"],
+                                failed_stage=failed_tr_st,
+                                failed_copilot_id=failed_tr_cid,
+                                record_clear_day_failure=bool(failed_tr_st and not will_retry_tr),
+                                fail_reason=(
+                                    "教学关主备两套作业均未能通关"
+                                    if (failed_tr_st and already_retried_tr)
+                                    else ("教学关自动作业未能通关" if failed_tr_st else "")
+                                ),
+                                skip_stage_failure_increment=will_retry_tr,
+                                selected_set_id=match_res.get("selected_set_id", ""),
+                                selected_set_title=match_res.get("selected_set_title", ""),
+                                now=self._now_cn(),
+                                sender=self._sender,
+                            )
+                            if res_tr.exit_code != 0:
+                                self._recover_screen_after_copilot(document)
+                            if failed_tr_st:
+                                if will_retry_tr:
+                                    retried_stages_this_run.add(failed_tr_st)
+                                    pending_retry_stage = failed_tr_st
+                                    self._log(
+                                        f"WARN 教学关 {failed_tr_st} 原作业 #{failed_tr_cid} 未通关，自动切换备选作业重试一次"
+                                    )
+                                    retry_with_backup = True
+                                else:
+                                    self._log(f"WARN 教学关 {failed_tr_st} 未能通关，今日暂停后续开荒")
+                                aborted_clear_loop = True
+                                break
+                        else:
+                            stage_span = (
+                                chunk[0]["stage"]
+                                if len(chunk) == 1
+                                else f"{chunk[0]['stage']}~{chunk[-1]['stage']}"
+                            )
+                            self._log(
+                                f"活动自动开荒：〈{ev.get('name')}〉推进 {stage_span}（共 {len(chunk)} 关，允许吃药={use_clear_med}，零助战三星校验）"
+                            )
+                            agent.set_runtime_status(
+                                self.config_dir,
+                                "running",
+                                f"正在自动开荒〈{ev.get('name')}〉{stage_span}",
+                            )
+                            cb_tasks = agent.build_copilot_phase_tasks(
+                                str(ev["prefix"]),
+                                chunk,
+                                use_sanity_potion=use_clear_med,
+                            )
+                            res_cb = self._maa_runner.run(
+                                cb_tasks,
+                                name_prefix="activity-clear-combat",
+                                document=document,
+                            )
+                            used_med_cb = used_medicines_from_output(res_cb.output)
+                            if remaining_exp > 0 and used_med_cb > 0:
+                                remaining_exp = max(0, remaining_exp - used_med_cb)
+                            if output_reports_startup_failure(res_cb.output):
+                                raise StartupFailure("活动自动开荒阶段检测到 StartUp 失败")
+                            cb_core = self._read_fresh_core_log(res_cb.started_ns)
+                            parsed_cb = agent.parse_copilot_clear_output(
+                                res_cb.output,
+                                cb_core,
+                                chunk,
+                                is_tutorial_bypass=False,
+                                exit_code=res_cb.exit_code,
+                            )
+                            if parsed_cb.get("navigation_failed"):
+                                self._log("WARN 活动关卡地图导航未到达，不拉黑作业且不计关卡熔断，本轮暂停开荒")
+                                self._recover_screen_after_copilot(document)
+                                aborted_clear_loop = True
+                                break
+                            failed_cb_st = str(parsed_cb["failed_stage"] or "")
+                            failed_cb_cid = next(
+                                (
+                                    str(e.get("copilot_id") or "")
+                                    for e in chunk
+                                    if e.get("stage") == failed_cb_st
+                                ),
+                                "",
+                            )
+                            already_retried_cb = bool(failed_cb_st and failed_cb_st in retried_stages_this_run)
+                            will_retry_cb = bool(
+                                failed_cb_st and (not already_retried_cb) and failed_cb_cid
+                            )
+                            cb_fail_reason = (
+                                "主备两套自动作业均未满三星"
+                                if (failed_cb_st and already_retried_cb)
+                                else ("自动抄作业未满三星" if failed_cb_st else "")
+                            )
+                            agent.record_event_progress(
+                                self.config_dir,
+                                ev,
+                                run_id=f"{res_cb.name}#{self._instance_id}",
+                                added_sanity=parsed_cb["spent_sanity"],
+                                newly_cleared=parsed_cb["cleared_stages"],
+                                failed_stage=failed_cb_st,
+                                failed_copilot_id=failed_cb_cid,
+                                record_clear_day_failure=bool(failed_cb_st and not will_retry_cb),
+                                fail_reason=cb_fail_reason,
+                                skip_stage_failure_increment=will_retry_cb,
+                                selected_set_id=match_res.get("selected_set_id", ""),
+                                selected_set_title=match_res.get("selected_set_title", ""),
+                                now=self._now_cn(),
+                                sender=self._sender,
+                            )
+                            battles_used += len(parsed_cb["cleared_stages"])
+                            self._log(
+                                f"活动自动开荒进度: 新首通={parsed_cb['cleared_stages']} 计入理智={parsed_cb['spent_sanity']} "
+                                f"理智耗尽停于={parsed_cb['sanity_stopped_stage'] or '无'} 失败关={failed_cb_st or '无'}"
+                            )
+                            if res_cb.exit_code != 0:
+                                self._recover_screen_after_copilot(document)
+                            if parsed_cb["sanity_stopped_stage"]:
+                                agent.set_runtime_status(
+                                    self.config_dir,
+                                    "idle",
+                                    f"首通已推完 {', '.join(parsed_cb['cleared_stages']) or '当前可用理智'}，待理智恢复续推 {parsed_cb['sanity_stopped_stage']}",
+                                )
+                                return {
+                                    "remaining_expiring_quota": remaining_exp,
+                                    "blocked": blocked_stages,
+                                    "battles": battles_used,
+                                    "degraded": False,
+                                    "stop_after_activity": True,
+                                    "reason": f"clear_sanity_exhausted:{parsed_cb['sanity_stopped_stage']}",
+                                }
+                            if failed_cb_st:
+                                if will_retry_cb:
+                                    retried_stages_this_run.add(failed_cb_st)
+                                    pending_retry_stage = failed_cb_st
+                                    self._log(
+                                        f"WARN 活动关卡 {failed_cb_st} 原作业 #{failed_cb_cid} 未三星通关，自动切换备选作业重试一次"
+                                    )
+                                    retry_with_backup = True
+                                aborted_clear_loop = True
+                                break
+
+                    if (
+                        not aborted_clear_loop
+                        and not retry_with_backup
+                        and first_unmatched
+                        and not match_res.get("network_error")
+                        and first_unmatched not in net_err_stages
+                    ):
+                        agent.record_event_progress(
+                            self.config_dir,
+                            ev,
+                            run_id=f"activity-no-guide-{first_unmatched}-{cur_gday}#{self._instance_id}",
+                            failed_stage=first_unmatched,
+                            record_clear_day_failure=True,
+                            fail_reason="PRTS 暂无 100% 自持干员零助战作业",
+                            now=self._now_cn(),
+                            sender=self._sender,
+                        )
+                    if not retry_with_backup:
+                        break
+                    plan = agent.evaluate_event_plan(
+                        config_dir=self.config_dir,
+                        catalog=catalog,
+                        inventory_items=inventory,
+                        inventory_verified=True,
+                        resource_dir=self.resource_dir,
+                        activity_file=self.activity_file,
+                        now=self._now_cn(),
+                    )
+                    ev = plan.get("active_event") or ev
+                    dec = plan.get("decision") or {}
+                    needed_uncleared = list(dec.get("needed_clear_stages") or [])
+                    if not needed_uncleared or dec.get("action") != "clear_then_farm":
+                        break
+
+            # Re-evaluate after auto-clear so newly unlocked farm stages can run immediately!
+            plan = agent.evaluate_event_plan(
+                config_dir=self.config_dir,
+                catalog=catalog,
+                inventory_items=inventory,
+                inventory_verified=True,
+                resource_dir=self.resource_dir,
+                activity_file=self.activity_file,
+                now=self._now_cn(),
+            )
+            ev = plan.get("active_event") or ev
+            dec = plan.get("decision") or {}
+
+        # 2) Auto-farm lowest-net-stock cleared event stage up to target_sanity.
+        # If best_overall is still locked (e.g. DS-8 lacked a PRTS guide on hour 1) while an earlier
+        # T3 farm stage (e.g. DS-6) IS already unlocked, fall back to farming that unlocked stage!
+        if dec.get("action") != "farm" or not dec.get("selected_stage"):
+            ready_fallback = next(
+                (
+                    c
+                    for c in (ev.get("candidates") or [])
+                    if isinstance(c, Mapping) and not c.get("blocked") and c.get("assumed_unlocked")
+                ),
+                None,
+            )
+            if ready_fallback is not None and not ev.get("shop_budget_met"):
+                self._log(
+                    f"目标最高优关卡暂未解锁，本轮先刷已解锁低库存活动关 {ready_fallback['stage']}（{ready_fallback['item_name']}）"
+                )
+                dec = {
+                    "action": "farm",
+                    "selected_stage": ready_fallback["stage"],
+                    "selected_item_id": ready_fallback["item_id"],
+                    "selected_item_name": ready_fallback["item_name"],
+                    "selected_ap_cost": ready_fallback["ap_cost"],
+                    "remaining_sanity_budget": ev.get("remaining_sanity", 4000),
+                }
+            else:
+                agent.set_runtime_status(self.config_dir, "idle", str(dec.get("reason") or "未进入活动刷取"))
+                return {
+                    "remaining_expiring_quota": remaining_exp,
+                    "blocked": blocked_stages,
+                    "battles": battles_used,
+                    "degraded": False,
+                    "stop_after_activity": False,
+                    "reason": str(dec.get("action") or "skip_farm"),
+                }
+
+        act_stage = str(dec["selected_stage"])
+        act_item_name = str(dec.get("selected_item_name") or "")
+        ap_cost = max(1, int(dec.get("selected_ap_cost", 21) or 21))
+        eff_target_sanity = int(ev.get("target_sanity") or ag_settings.get("target_sanity", 4000) or 4000)
+        rem_sanity_budget = max(1, int(dec.get("remaining_sanity_budget", eff_target_sanity) or eff_target_sanity))
+        budget_times = max(1, (rem_sanity_budget + ap_cost - 1) // ap_cost)
+        farm_med = (
+            999
+            if (medicine_mode == "cultivation_all" or force_clear_med)
+            else (remaining_exp if medicine_mode == "expire_only" else 0)
+        )
+        # Always set medicine_expire_days=1 under `expire_only` (even when farm_med == 0) so
+        # MaaCore MedicineCounterTaskPlugin opens the sanity medicine dialog on 0 sanity to rescue
+        # <24h expiring potions AND log `init_count medicine` TRC timestamps!
+        farm_exp_days = 1 if medicine_mode == "expire_only" and not force_clear_med else 0
+        max_cap = max(
+            self.limits.max_total_battles,
+            remaining_exp * 25 if farm_med > 0 and medicine_mode == "expire_only" else 0,
+            150 if farm_med > 0 else 0,
+        )
+        farm_times = min(budget_times, max_cap)
+        confirmed_at = self._currency(self._payload()).get("confirmed_at")
+
+        self._log(
+            f"活动净库存优先：锁定 {act_stage}（{act_item_name}，剩余搬店理智额度={rem_sanity_budget}，上限 {farm_times} 战，medicine={farm_med}，expire_days={farm_exp_days}）"
+        )
+        agent.set_runtime_status(
+            self.config_dir,
+            "running",
+            f"正在刷取低库存活动关 {act_stage}（{act_item_name}）",
+        )
+        task = fight_task(
+            act_stage,
+            times=farm_times,
+            series=self.limits.series,
+            name="活动低库存刷取",
+            medicine=farm_med,
+            medicine_expire_days=farm_exp_days,
+        )
+        res_farm = self._maa_runner.run(
+            [task, dict(DEPOT_TASK)],
+            name_prefix="activity-agent-farm",
+            document=document,
+        )
+        settled = settlement_count(res_farm.output)
+        if settled == 0 and res_farm.exit_code != 0:
+            farm_core = self._read_fresh_core_log(res_farm.started_ns)
+            settled = farm_core.count('"what":"StageDrops"')
+        used_med = used_medicines_from_output(res_farm.output)
+        if remaining_exp > 0 and used_med > 0:
+            remaining_exp = max(0, remaining_exp - used_med)
+        battles_used += max(1, settled)
+        self._log(
+            f"活动低库存刷取结算={settled} 用药={used_med} stage={act_stage} exit={res_farm.exit_code}"
+        )
+        self._record_lmd_from_output(
+            res_farm.output,
+            run_name=res_farm.name,
+            catalog=catalog,
+            confirmed_at=confirmed_at,
+        )
+        if output_reports_startup_failure(res_farm.output):
+            raise StartupFailure(f"活动刷取阶段检测到 StartUp 失败（{act_stage}）")
+        fight_err = output_reports_fight_error(res_farm.output)
+        if output_reports_device_failure(res_farm.output) or (
+            res_farm.exit_code != 0 and not fight_err
+        ):
+            if settled > 0:
+                agent.record_event_progress(
+                    self.config_dir,
+                    ev,
+                    run_id=f"{res_farm.name}#{self._instance_id}",
+                    added_sanity=settled * ap_cost,
+                    sender=self._sender,
+                )
+            raise StartupFailure(f"活动刷取阶段疑似设备/连接失败 exit={res_farm.exit_code}（{act_stage}）")
+
+        first_rerun_probe_failed = bool(
+            fight_err and settled == 0 and ev.get("is_rerun") and not ev.get("rerun_needs_clear")
+        )
+        updated_rec = agent.record_event_progress(
+            self.config_dir,
+            ev,
+            run_id=f"{res_farm.name}#{self._instance_id}",
+            added_sanity=settled * ap_cost,
+            failed_stage="" if first_rerun_probe_failed else (act_stage if (fight_err and settled == 0) else ""),
+            rerun_fight_failed=first_rerun_probe_failed,
+            sender=self._sender,
+        )
+        if fight_err:
+            if first_rerun_probe_failed:
+                self._log(
+                    f"WARN 复刻活动关 {act_stage} 尚未解锁代理指挥，已自动标记需自动抄作业开荒（下一轮自动首通）"
+                )
+            blocked_stages.append(act_stage)
+            self._log(f"WARN 活动关卡 {act_stage} 战斗或导航失败，熔断该关并回退培养/常驻关卡")
+            agent.set_runtime_status(
+                self.config_dir, "idle", f"活动关 {act_stage} 战斗失败，已回退常驻"
+            )
+            return {
+                "remaining_expiring_quota": remaining_exp,
+                "blocked": blocked_stages,
+                "battles": battles_used,
+                "degraded": False,
+                "stop_after_activity": False,
+                "reason": "activity_fight_error",
+            }
+
+        items = complete_depot(res_farm)
+        if items is None:
+            self._log(f"WARN 活动刷取 {act_stage} 未取得完整 Depot 快照，本轮停止后续刷取")
+            self._mark_inventory_failed("活动刷取 Depot 扫描不完整，保留上一次库存")
+            agent.set_runtime_status(self.config_dir, "failed", "活动刷取后仓库扫描不完整")
+            return {
+                "remaining_expiring_quota": remaining_exp,
+                "blocked": blocked_stages,
+                "battles": battles_used,
+                "degraded": True,
+                "stop_after_activity": True,
+                "reason": "depot_incomplete",
+            }
+        inventory.clear()
+        inventory.update(items)
+        self._service.save_inventory(self.config_dir, inventory)
+
+        sanity_pair = last_sanity(res_farm.output)
+        no_sanity_for_fallback = (
+            sanity_pair is not None
+            and sanity_pair[0] < 6
+            and remaining_exp <= 0
+            and medicine_mode != "cultivation_all"
+            and not force_clear_med
+        )
+        total_spent = int(updated_rec.get("spent_sanity", 0) or 0)
+        budget_met_now = total_spent >= eff_target_sanity
+        agent.set_runtime_status(
+            self.config_dir,
+            "idle",
+            f"已刷 {act_stage} × {settled} 战（累计 {total_spent}/{eff_target_sanity} 理智）",
+        )
+        if budget_met_now and not no_sanity_for_fallback:
+            self._log(
+                f"活动搬店理智目标已达成（{total_spent}/{eff_target_sanity}），剩余理智无缝回流培养/常驻关卡"
+            )
+            return {
+                "remaining_expiring_quota": remaining_exp,
+                "blocked": blocked_stages,
+                "battles": battles_used,
+                "degraded": False,
+                "stop_after_activity": False,
+                "reason": "activity_budget_met_continue",
+            }
+        return {
+            "remaining_expiring_quota": remaining_exp,
+            "blocked": blocked_stages,
+            "battles": battles_used,
+            "degraded": False,
+            "stop_after_activity": True,
+            "reason": "activity_farm_done",
+        }
 
     def _run_pre_activity_if_needed(
         self,
@@ -2641,24 +3619,54 @@ class CultivationRuntime:
         require_enabled: bool = True,
         include_elite: bool = True,
         include_mastery: bool = True,
+        deferred_mastery_out: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         combined_plans: list[dict[str, Any]] = []
-        if include_elite:
+        payload: dict[str, Any] = {}
+        if include_elite or include_mastery:
             try:
                 payload = self._payload()
             except Exception:
                 payload = {}
-            combined_plans.extend(
-                elite_plans_from_payload(payload, require_auto_elite=require_enabled)
+        elite_plans: list[dict[str, Any]] = []
+        if include_elite:
+            elite_plans = elite_plans_from_payload(
+                payload, require_auto_elite=require_enabled
             )
+            combined_plans.extend(elite_plans)
         if include_mastery:
             try:
                 state = self._service.load_state(self.config_dir)
             except Exception:
                 state = {}
-            mastery_task = oper_progress_task_from_state(
-                state, require_enabled=require_enabled
+            elites_fn = getattr(self._service_module, "owned_operator_elites", None)
+            if callable(elites_fn):
+                try:
+                    operator_elites = elites_fn(payload) or {}
+                except Exception:
+                    operator_elites = _owned_operator_elites(payload)
+            else:
+                operator_elites = _owned_operator_elites(payload)
+            promoting_to_e2 = {
+                (str(item.get("role") or ""), str(item.get("name") or ""))
+                for item in elite_plans
+                if isinstance(item, Mapping) and item.get("elite") == 2
+            }
+            deferred_list: list[dict[str, Any]] = (
+                deferred_mastery_out if isinstance(deferred_mastery_out, list) else []
             )
+            mastery_task = oper_progress_task_from_state(
+                state,
+                require_enabled=require_enabled,
+                operator_elites=operator_elites,
+                promoting_to_e2=promoting_to_e2,
+                deferred_out=deferred_list,
+            )
+            if deferred_list:
+                desc = "、".join(
+                    f"{entry['name']}(精英{entry['elite']})" for entry in deferred_list
+                )
+                self._log(f"延迟跳过未精 2 专精计划（待精 2 后自动衔接）: {desc}")
             if mastery_task is not None:
                 combined_plans.extend(
                     (mastery_task.get("params") or {}).get("plans") or []
@@ -2708,6 +3716,122 @@ class CultivationRuntime:
             self._log(f"WARN 技能专精回调记录失败: {type(error).__name__}")
             return False
 
+    def _fast_mastery_enabled(self) -> bool:
+        try:
+            state = self._service.load_state(self.config_dir)
+        except Exception:
+            return False
+        mastery = state.get("mastery") if isinstance(state, Mapping) else None
+        if not isinstance(mastery, Mapping) or mastery.get("enabled") is not True:
+            return False
+        fs = mastery.get("fast_schedule")
+        return isinstance(fs, Mapping) and fs.get("enabled") is True
+
+    def _has_active_mastery_training(self) -> bool:
+        try:
+            state = self._service.load_state(self.config_dir)
+        except Exception:
+            return False
+        mastery = state.get("mastery") if isinstance(state, Mapping) else None
+        plans = mastery.get("plans") if isinstance(mastery, Mapping) else None
+        if not isinstance(plans, list):
+            return False
+        for plan in plans:
+            if not isinstance(plan, Mapping):
+                continue
+            if not plan.get("enabled", True) or plan.get("completed", False):
+                continue
+            if plan.get("status") in ("training", "busy"):
+                return True
+        return False
+
+    def _run_mastery_training_probe(
+        self,
+        document: Mapping[str, Any],
+        *,
+        trailing_tasks: Sequence[Mapping[str, Any]] = (),
+        include_closedown: bool = False,
+    ) -> dict[str, Any] | None:
+        """Isolated non-fatal Infrast(Training) OCR probe after Depot/OperBox.
+
+        Guarantees trailing_tasks / CloseDown execute in a guarded fallback even
+        if the probe run raises or exits non-zero before CloseDown completes.
+        """
+        close_tasks: list[dict[str, Any]] = (
+            [dict(t) for t in trailing_tasks]
+            if trailing_tasks
+            else ([closedown_task_for_config(self.config_dir)] if include_closedown else [])
+        )
+        probe_tasks: list[dict[str, Any]] = [dict(INFRAST_TRAINING_PROBE_TASK), *close_tasks]
+        closedown_done = False
+        try:
+            probe_res = self._maa_runner.run(
+                probe_tasks,
+                name_prefix="cultivation-mastery-probe",
+                document=document,
+            )
+            closedown_done = probe_res.exit_code == 0
+            core_log = self._read_fresh_core_log(probe_res.started_ns)
+            sched = load_sibling("maa_mastery_scheduler")
+            parsed = sched.parse_infrast_training_probe(core_log, probe_res.output)
+            if parsed.get("state") == "time_left":
+                self._log(
+                    f"训练室计时探针: 剩余 {parsed.get('raw_time')} "
+                    f"({parsed.get('remaining_seconds')}s, source={parsed.get('source')})"
+                )
+            elif parsed.get("state") in ("completed", "idle"):
+                self._log(
+                    f"训练室计时探针: state={parsed.get('state')} (source={parsed.get('source')})"
+                )
+            else:
+                self._log(
+                    f"训练室计时探针未读到有效剩余时长 (exit={probe_res.exit_code})，将使用保守公式估算"
+                )
+            return parsed
+        except Exception as error:
+            self._log(f"WARN 训练室计时探针异常（已隔离，不影响主任务）: {type(error).__name__}")
+            return None
+        finally:
+            if close_tasks and not closedown_done:
+                try:
+                    self._maa_runner.run(
+                        close_tasks,
+                        name_prefix="cultivation-mastery-close-fallback",
+                        document=document,
+                    )
+                except Exception as close_err:
+                    self._log(
+                        f"WARN 训练室探针后兜底收尾异常（已忽略）: {type(close_err).__name__}"
+                    )
+
+    def _replan_fast_mastery(
+        self,
+        *,
+        probe: Mapping[str, Any] | None = None,
+        source: str = "regular_daily",
+        busy_wake: bool = False,
+    ) -> dict[str, Any] | None:
+        try:
+            sched = load_sibling("maa_mastery_scheduler")
+            fs = sched.replan_after_oper_progress(
+                self.config_dir,
+                self.catalog_path,
+                probe=probe,
+                source=source,
+                busy_wake=busy_wake,
+                resource_dir=self.resource_dir,
+                now=self._now(),
+                sender=self._sender,
+            )
+            self._log(
+                f"快速专精排程更新: status={fs.get('status')} "
+                f"label={fs.get('status_label')} source={fs.get('time_source')}"
+            )
+            return fs
+        except Exception as error:
+            self._log(f"WARN 快速专精排程更新失败（已隔离）: {type(error).__name__}")
+            return None
+
     def _run_tail(
         self,
         document: Mapping[str, Any],
@@ -2721,6 +3845,7 @@ class CultivationRuntime:
             phase.append(dict(fallback))
         phase.extend(dict(task) for task in tail)
         oper_task = self._oper_progress_task(require_enabled=True)
+        fast_mastery_active = bool(oper_task is not None and self._fast_mastery_enabled())
         # 收尾双扫描必须插在首个 CloseDown 之前：CloseDown 之后游戏已关闭，扫描必然失败。
         closing_tasks = (
             [oper_task, dict(DEPOT_TASK), dict(OPERBOX_TASK)]
@@ -2735,8 +3860,13 @@ class CultivationRuntime:
             ),
             None,
         )
+        trailing_close: list[dict[str, Any]] = []
         if close_index is None:
             phase.extend(closing_tasks)
+        elif fast_mastery_active:
+            # 快速专精开启时，将 CloseDown 推迟到隔离的训练室探针之后执行，避免游戏提前关闭。
+            trailing_close = phase[close_index:]
+            phase = phase[:close_index] + closing_tasks
         else:
             # 其它任务相对次序保持原样，只把双扫描提前到 CloseDown 前。
             phase[close_index:close_index] = closing_tasks
@@ -2769,10 +3899,29 @@ class CultivationRuntime:
             self._mark_operator_stale("tail_depot_incomplete", result.output)
         trusted = False
         if self._persist_operbox(
-            result.output, started_ns=result.started_ns, mark_stale_on_failure=True
+            result.output,
+            started_ns=result.started_ns,
+            mark_stale_on_failure=True,
+            exit_code=result.exit_code,
         ):
             # 接管路径的收尾同样复核练度，保证前端看到最新缺口。
             trusted = self._reconcile_snapshot(strict=False, fresh_inventory=items)
+        if fast_mastery_active:
+            probe: dict[str, Any] | None = None
+            if result.exit_code == 0 and self._has_active_mastery_training():
+                probe = self._run_mastery_training_probe(
+                    document, trailing_tasks=trailing_close
+                )
+            elif trailing_close:
+                try:
+                    self._maa_runner.run(
+                        trailing_close,
+                        name_prefix="cultivation-tail-close",
+                        document=document,
+                    )
+                except Exception:
+                    pass
+            self._replan_fast_mastery(probe=probe, source="regular_daily")
         # 复核不可信（未拥有/并发修改）或本轮已记失败时，绝不按旧 goal 发齐料通知。
         allow_goals = bool(items is not None and trusted and not force_failure)
         if allow_goals or oper_task is not None:
@@ -2789,7 +3938,9 @@ class CultivationRuntime:
             message = "培养扫描未完成，本轮记失败"
         return self._finish(exit_code, message)
 
-    def _mark_operator_stale(self, code: str, source_log: str = "") -> None:
+    def _mark_operator_stale(
+        self, code: str, source_log: str = "", *, message: str | None = None
+    ) -> None:
         """扫描不完整时保留旧 snapshot，只写 failed state 让 UI 判定过期。"""
 
         try:
@@ -2801,7 +3952,7 @@ class CultivationRuntime:
             module.save_failed_attempt(
                 self.config_dir / OPERATOR_STATE_NAME,
                 code=code,
-                message="收尾扫描未完成，保留上一次完整快照",
+                message=message or "收尾扫描未完成，保留上一次完整快照",
                 source_log=source_log or "",
             )
         except Exception as error:
@@ -2846,6 +3997,7 @@ class CultivationRuntime:
         *,
         started_ns: int = 0,
         mark_stale_on_failure: bool = False,
+        exit_code: int | None = None,
     ) -> bool:
         try:
             module = load_sibling("maa_operator_box")
@@ -2855,7 +4007,23 @@ class CultivationRuntime:
         try:
             # maa-cli stdout 只给 done=false 时，用本轮更新过的 MaaCore 日志补最终回调。
             core_log = self._read_fresh_core_log(started_ns)
+            failure = module.output_reports_operbox_failure(output or "", core_log)
+            if failure:
+                raise module.OperatorBoxError(
+                    "operbox_task_failed",
+                    "$",
+                    f"OperBox 任务失败（{failure}），未保存干员快照",
+                )
             callback, source = module.extract_final_callback_from_sources(output, core_log)
+            if exit_code is not None and exit_code != 0:
+                runner_status = module.detect_operbox_task_status(output or "")
+                core_status = module.detect_core_operbox_task_status(core_log)
+                if runner_status != "completed" and core_status != "completed":
+                    raise module.OperatorBoxError(
+                        "operbox_run_failed",
+                        "$",
+                        f"OperBox 所在阶段执行失败（exit={exit_code}），未保存干员快照",
+                    )
             source_log = output
             if source == "maacore_debug":
                 # 与 maa-operator-scan.py 一致：把最终 core 回调追加进证据文本，
@@ -2876,6 +4044,18 @@ class CultivationRuntime:
             )
             self._log(f"干员快照已更新（来源={source}）")
             return True
+        except module.OperatorBoxError as error:
+            self._log(f"WARN 干员快照未更新: {error.code}: {error.message}")
+            if mark_stale_on_failure or error.code in {
+                "operbox_task_failed",
+                "empty_owned_snapshot_rejected",
+            }:
+                self._mark_operator_stale(
+                    error.code or "operbox_callback_incomplete",
+                    output,
+                    message=error.message,
+                )
+            return False
         except Exception as error:
             self._log(f"WARN 干员快照未更新: {type(error).__name__}")
             if mark_stale_on_failure:
@@ -2963,6 +4143,7 @@ class CultivationRuntime:
     def _finish(self, exit_code: int, message: str) -> int:
         status = "idle" if exit_code == 0 else "failed"
         self._service.set_runtime(self.config_dir, status, message)
+        self._reset_activity_agent_if_running(status, message)
         self._log(f"runtime_exit={exit_code} status={status} {message}")
         return exit_code
 
@@ -2970,6 +4151,7 @@ class CultivationRuntime:
         """被信号或 Ctrl-C 打断时落盘 interrupted，避免 runtime 永久停在 running。"""
 
         self._service.set_runtime(self.config_dir, "interrupted", f"运行被中断: {reason}")
+        self._reset_activity_agent_if_running("interrupted", f"运行被中断: {reason}")
 
     # -- scan / run 入口 --------------------------------------------------
 
@@ -2986,7 +4168,10 @@ class CultivationRuntime:
             return result.exit_code or EXIT_FAILED
         self._service.save_inventory(self.config_dir, items)
         if self._persist_operbox(
-            result.output, started_ns=result.started_ns, mark_stale_on_failure=True
+            result.output,
+            started_ns=result.started_ns,
+            mark_stale_on_failure=True,
+            exit_code=result.exit_code,
         ):
             # 独立扫描同样复核目标练度，供前端立即看到最新缺口。
             self._reconcile_snapshot(strict=False, fresh_inventory=items)
@@ -3006,16 +4191,27 @@ class CultivationRuntime:
         return result.exit_code
 
     def run_mastery(self) -> int:
+        deferred_mastery: list[dict[str, Any]] = []
         oper_task = self._oper_progress_task(
             require_enabled=False,
             include_elite=False,
             include_mastery=True,
+            deferred_mastery_out=deferred_mastery,
         )
         if oper_task is None:
-            self._log("没有待执行的技能专精计划")
-            self._service.set_mastery_runtime(
-                self.config_dir, "idle", "没有待执行的技能专精计划"
-            )
+            if deferred_mastery:
+                desc = "、".join(
+                    f"{entry['name']}(精英{entry['elite']})"
+                    for entry in deferred_mastery
+                )
+                msg = (
+                    f"待执行的专精干员尚未达到精英 2（{desc}），将待精 2 后自动衔接"
+                    "（若已在游戏内手动精二，请先执行库存识别）"
+                )
+            else:
+                msg = "没有待执行的技能专精计划"
+            self._log(msg)
+            self._service.set_mastery_runtime(self.config_dir, "idle", msg)
             return EXIT_DISABLED
         ensure_mastery_task_file(self.config_dir, oper_task)
         self._service.set_mastery_runtime(
@@ -3048,9 +4244,14 @@ class CultivationRuntime:
             self._mark_inventory_failed("专精执行后 Depot 扫描不完整，保留上一次库存")
             self._invalidate_balance_best_effort("mastery_depot_incomplete")
         if self._persist_operbox(
-            result.output, started_ns=result.started_ns, mark_stale_on_failure=False
+            result.output,
+            started_ns=result.started_ns,
+            mark_stale_on_failure=False,
+            exit_code=result.exit_code,
         ):
             self._reconcile_snapshot(strict=False, fresh_inventory=items)
+        if self._fast_mastery_enabled():
+            self._replan_fast_mastery(probe=None, source="manual_mastery")
         self._deliver_notifications(include_goals=False)
         if result.exit_code != 0:
             if not recorded:
@@ -3065,6 +4266,165 @@ class CultivationRuntime:
                 self.config_dir, "idle", "技能专精任务已执行（未收到进度变更回调）"
             )
         return EXIT_OK
+
+    def execute_mastery_fast(self) -> int:
+        """Lightweight scheduled fast-mastery wake-up: StartUp -> OperProgress -> Depot,
+        followed by isolated non-fatal Infrast(Training) OCR probe + CloseDown (omits OperBox)."""
+        if not self._fast_mastery_enabled():
+            self._log("快速专精未启用或总开关关闭，跳过本次轻量唤醒")
+            return EXIT_OK
+        oper_task = self._oper_progress_task(
+            require_enabled=True,
+            include_elite=False,
+            include_mastery=True,
+        )
+        if oper_task is None:
+            self._log("快速专精唤醒：当前没有待执行的技能专精计划，刷新排程后退出")
+            self._replan_fast_mastery(probe=None, source="fast_wake")
+            return EXIT_OK
+
+        self._service.set_mastery_runtime(
+            self.config_dir, "running", "快速专精自动唤醒：正在衔接技能专精"
+        )
+        phase = [startup_task_for_config(self.config_dir), oper_task, dict(DEPOT_TASK)]
+        document = {"tasks": phase}
+        result = self._maa_runner.run(
+            phase, name_prefix=MASTERY_FAST_TASK_NAME, document=document
+        )
+        if output_reports_startup_failure(result.output):
+            self._log("WARN 快速专精唤醒期间检测到 StartUp 失败")
+            self._service.set_mastery_runtime(
+                self.config_dir, "failed", "快速专精唤醒 StartUp 启动失败"
+            )
+            return EXIT_STARTUP_FAILED
+        if result.exit_code != 0 and output_reports_device_failure(result.output):
+            self._log(f"WARN 快速专精唤醒期间检测到设备/连接异常 exit={result.exit_code}")
+            self._service.set_mastery_runtime(
+                self.config_dir, "failed", f"快速专精唤醒设备异常（exit={result.exit_code}）"
+            )
+            return result.exit_code
+
+        core_log = self._read_fresh_core_log(result.started_ns)
+        details_list, summary = extract_oper_progress_callbacks(result.output, core_log)
+        busy_only = False
+        if details_list:
+            detail_enum = getattr(self._service_module, "OPER_PROGRESS_DETAIL_ENUM", {})
+            norm_details = [
+                detail_enum.get(d.get("result_detail"), str(d.get("result_detail") or ""))
+                if type(d.get("result_detail")) is int
+                else str(d.get("result_detail") or "")
+                for d in details_list
+                if isinstance(d, Mapping)
+            ]
+            busy_only = bool(norm_details) and all(
+                code == "TrainingRoomBusy" for code in norm_details
+            )
+
+        recorded = False
+        if details_list or summary is not None:
+            try:
+                recorded = bool(
+                    self._service.record_mastery_results(
+                        self.config_dir,
+                        self.catalog_path,
+                        details_list,
+                        summary=summary,
+                        submitted_plans=(oper_task.get("params") or {}).get("plans"),
+                    )
+                )
+                if recorded:
+                    self._log(
+                        f"技能专精回调已更新: 明细={len(details_list)} 条"
+                        + (f" 汇总={summary}" if summary else "")
+                    )
+            except Exception as error:
+                self._log(f"WARN 快速专精回调记录失败: {type(error).__name__}")
+
+        items = complete_depot(result)
+        if items is not None:
+            self._service.save_inventory(self.config_dir, items)
+            self._log(f"快速专精唤醒后库存快照已更新: {len(items)} 种物品")
+        else:
+            self._log("WARN 快速专精唤醒后 Depot 扫描不完整，保留旧库存并标记过期")
+            self._mark_inventory_failed("快速专精唤醒后 Depot 扫描不完整，保留上一次库存")
+            self._invalidate_balance_best_effort("mastery_fast_depot_incomplete")
+
+        # Isolated non-fatal Infrast(Training) OCR probe + CloseDown (never poisons Depot!)
+        probe: dict[str, Any] | None = None
+        if result.exit_code == 0 and (self._has_active_mastery_training() or busy_only):
+            probe = self._run_mastery_training_probe(document, include_closedown=True)
+        else:
+            try:
+                self._maa_runner.run(
+                    [closedown_task_for_config(self.config_dir)],
+                    name_prefix="cultivation-mastery-fast-close",
+                    document=document,
+                )
+            except Exception:
+                pass
+
+        fs = self._replan_fast_mastery(
+            probe=probe, source="fast_wake", busy_wake=busy_only
+        )
+
+        # Deduped single Telegram notification (never spam on silent busy reschedule)
+        if not busy_only:
+            self._deliver_fast_mastery_notifications(fs)
+
+        if result.exit_code != 0:
+            if not recorded:
+                self._service.set_mastery_runtime(
+                    self.config_dir,
+                    "failed",
+                    f"快速专精唤醒执行失败（exit={result.exit_code}）",
+                )
+            return result.exit_code
+        if not recorded:
+            self._service.set_mastery_runtime(
+                self.config_dir, "idle", "快速专精唤醒已执行（未收到进度变更回调）"
+            )
+        return EXIT_OK
+
+    def _deliver_fast_mastery_notifications(
+        self, fast_schedule: Mapping[str, Any] | None
+    ) -> None:
+        try:
+            pending = self._service.pending_notifications(
+                self.config_dir,
+                self.catalog_path,
+                include_goals=False,
+                include_uncompleted_goals=False,
+            )
+        except TypeError:
+            try:
+                pending = self._service.pending_notifications(
+                    self.config_dir, self.catalog_path
+                )
+            except Exception:
+                return
+        except Exception:
+            return
+        if not pending:
+            return
+        extra_line = ""
+        try:
+            sched = load_sibling("maa_mastery_scheduler")
+            extra_line = sched.format_tg_fast_schedule_line(fast_schedule)
+        except Exception:
+            extra_line = ""
+        for idx, entry in enumerate(pending):
+            text = str(entry.get("text") or "")
+            if extra_line and idx == len(pending) - 1:
+                text = text + "\n" + extra_line
+            try:
+                delivered = bool(self._sender(text))
+            except Exception:
+                delivered = False
+            if delivered:
+                try:
+                    self._service.mark_notified(self.config_dir, entry["key"])
+                except Exception:
+                    pass
 
     def run_elite(self) -> int:
         oper_task = self._oper_progress_task(
@@ -3113,7 +4473,10 @@ class CultivationRuntime:
             self._mark_operator_stale("elite_depot_incomplete", result.output)
         reconciled = False
         if self._persist_operbox(
-            result.output, started_ns=result.started_ns, mark_stale_on_failure=True
+            result.output,
+            started_ns=result.started_ns,
+            mark_stale_on_failure=True,
+            exit_code=result.exit_code,
         ):
             reconciled = self._reconcile_snapshot(strict=False, fresh_inventory=items)
         self._deliver_notifications(
@@ -3134,6 +4497,46 @@ class CultivationRuntime:
         )
         self._service.set_runtime(self.config_dir, "idle", message)
         return EXIT_OK
+
+    def run_activity(self, *, allow_medicine: bool = False) -> int:
+        try:
+            agent = load_sibling("maa_activity_agent")
+            ev = agent.discover_active_event(
+                config_dir=self.config_dir,
+                resource_dir=self.resource_dir,
+                activity_file=self.activity_file,
+                now=self._now_cn(),
+            )
+        except Exception as error:
+            self._log(f"活动自动代理初始化失败: {type(error).__name__}: {error}")
+            return EXIT_FAILED
+        if ev is None:
+            self._log("当前没有开放中的 SideStory 活动，取消执行")
+            return EXIT_DISABLED
+        task_name = ensure_activity_run_task_file(self.config_dir).stem
+        agent.set_runtime_status(
+            self.config_dir,
+            "running",
+            f"正在执行活动代理〈{ev.get('name')}〉" + ("（允许吃药推进）" if allow_medicine else ""),
+        )
+        result = self._runner_script.run(
+            task_name,
+            ["--debug"],
+            env_extra={
+                "MAA_ACTIVITY_AGENT_FORCE_TAKEOVER": "1",
+                "MAA_ACTIVITY_CLEAR_MEDICINE": "1" if allow_medicine else "0",
+            },
+        )
+        if result.exit_code == LOCK_BUSY_EXIT:
+            self._log("任务锁被其他 MAA 任务占用（exit=75），本次活动代理未执行")
+            agent.set_runtime_status(self.config_dir, "idle", "任务锁忙，稍后重试")
+        elif result.exit_code != 0:
+            self._reset_activity_agent_if_running(
+                "failed", f"活动代理执行失败（exit={result.exit_code}）"
+            )
+        else:
+            self._reset_activity_agent_if_running("idle", "活动代理执行完成")
+        return result.exit_code
 
     # -- 每轮收尾扫描 ------------------------------------------------------
 
@@ -3201,10 +4604,18 @@ class CultivationRuntime:
             )
         reconciled = False
         if self._persist_operbox(
-            result.output, started_ns=result.started_ns, mark_stale_on_failure=True
+            result.output,
+            started_ns=result.started_ns,
+            mark_stale_on_failure=True,
+            exit_code=result.exit_code,
         ):
             # 收尾后同步校正目标练度（手动升级过就顺势改缺口；达标记完成）。
             reconciled = self._reconcile_snapshot(strict=False, fresh_inventory=items)
+        if oper_task is not None and self._fast_mastery_enabled():
+            probe: dict[str, Any] | None = None
+            if result.exit_code == 0 and self._has_active_mastery_training():
+                probe = self._run_mastery_training_probe(document)
+            self._replan_fast_mastery(probe=probe, source="regular_daily")
         if reconciled or oper_task is not None:
             self._deliver_notifications(
                 include_goals=reconciled,
@@ -3275,6 +4686,29 @@ def ensure_elite_task_file(config_dir: Path, oper_task: Mapping[str, Any]) -> Pa
     return path
 
 
+def ensure_activity_run_task_file(config_dir: Path) -> Path:
+    """写入手动活动开荒与低库存刷取任务文件（经 maa-run.sh 接管设备准备与收尾）。"""
+
+    path = Path(config_dir) / "tasks" / "cultivation-activity-agent-run.toml"
+    text = dump_document(
+        {
+            "tasks": [
+                startup_task_for_config(Path(config_dir)),
+                fight_task("1-7", times=99, series=1, name="理智作战"),
+                {"name": "领取奖励", "type": "Award", "params": {"award": True}},
+                closedown_task_for_config(Path(config_dir)),
+            ]
+        }
+    )
+    try:
+        if path.read_text(encoding="utf-8") == text:
+            return path
+    except OSError:
+        pass
+    write_text_atomic(path, text)
+    return path
+
+
 def resolve_config_dir(task_file: Path | None = None, explicit: str | None = None) -> Path:
     if explicit:
         return Path(explicit)
@@ -3310,10 +4744,13 @@ def build_parser() -> argparse.ArgumentParser:
         choices=(
             "check",
             "execute",
+            "execute-mastery-fast",
             "scan",
             "run",
             "mastery",
             "elite",
+            "activity-run",
+            "activity-run-medicine",
             "invalidate-for-task",
             "closing-scan",
         ),
@@ -3381,12 +4818,16 @@ def main(argv: Sequence[str] | None = None, **overrides: Any) -> int:
                 sys.stderr.write("[CULTIVATION] execute 需要 --task-file\n")
                 return EXIT_USAGE
             return runtime.execute(Path(args.task_file))
+        if args.mode == "execute-mastery-fast":
+            return runtime.execute_mastery_fast()
         if args.mode == "scan":
             return runtime.scan()
         if args.mode == "mastery":
             return runtime.run_mastery()
         if args.mode == "elite":
             return runtime.run_elite()
+        if args.mode in ("activity-run", "activity-run-medicine"):
+            return runtime.run_activity(allow_medicine=(args.mode == "activity-run-medicine"))
         if args.mode == "closing-scan":
             if not args.task_file:
                 return EXIT_USAGE

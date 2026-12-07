@@ -119,7 +119,10 @@ OPBOX_MANAGED_BEGIN = b"# BEGIN MAA_WEBUI_OPERATOR_SCAN"
 OPBOX_MANAGED_END = b"# END MAA_WEBUI_OPERATOR_SCAN"
 
 EPHEMERAL_TASK_STEM_RE = re.compile(
-    r"^_|^operator-scan$|-(?:effective|activity|takeover|medicine)-\d+|^cultivation-(?:phase|closing)-|^cultivation-(?:scan|mastery|elite)$"
+    r"^_|^operator-scan$|-(?:effective|activity|takeover|medicine|actagent)-\d+"
+    r"|^cultivation-(?:phase|closing|plain|baseline|scan|pre-activity|batch|tail|tail-close|mastery-probe|mastery-close-fallback|mastery-fast|mastery-fast-close)-"
+    r"|^activity-(?:screen-recover|clear-tr|clear-combat|agent-farm)-\d+-\d+$"
+    r"|^cultivation-(?:scan|mastery(?:-fast)?|elite|activity-agent-run)$"
 )
 BACKUP_ALLOWED_PATH_RE = re.compile(
     r"^(?:"
@@ -129,6 +132,7 @@ BACKUP_ALLOWED_PATH_RE = re.compile(
     r"|runtime-settings\.json"
     r"|infrast-schedule\.json"
     r"|medicine-plan\.json"
+    r"|activity-agent\.json"
     r"|operator-box\.json"
     r"|operator-box-state\.json"
     r"|cultivation/state\.json"
@@ -181,6 +185,8 @@ def next_daily_run(crontab_raw: bytes, now: datetime | None = None) -> datetime:
     entries: list[tuple[int, int, set[int]]] = []
     for line in crontab_raw.splitlines():
         if line.lstrip().startswith(b"#"):
+            continue
+        if b"--scheduled-time" in line:
             continue
         match = DAILY_CRON_RE.search(line)
         if not match:
@@ -1704,6 +1710,7 @@ def export_config_backup(
         "weekly-plan.json",
         "infrast-schedule.json",
         "medicine-plan.json",
+        "activity-agent.json",
         "operator-box.json",
         "operator-box-state.json",
         "cultivation/state.json",

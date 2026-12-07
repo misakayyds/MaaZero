@@ -41,6 +41,16 @@ func prepareCronSpool(rootfs, dataRoot string) {
 		_ = os.Chown(rootCron, 0, crontabGID)
 		_ = os.Chmod(rootCron, 0600)
 	}
+	etcCronD := filepath.Join(rootfs, "etc", "cron.d")
+	if info, err := os.Lstat(etcCronD); err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+		_ = os.Chown(etcCronD, 0, 0)
+		_ = os.Chmod(etcCronD, 0755)
+		masteryCron := filepath.Join(etcCronD, masterySchedulerCronName)
+		if cinfo, cerr := os.Lstat(masteryCron); cerr == nil && cinfo.Mode().IsRegular() {
+			_ = os.Chown(masteryCron, 0, 0)
+			_ = os.Chmod(masteryCron, 0644)
+		}
+	}
 }
 
 func resolveGroupGID(groupFile, groupName string, fallback int) int {

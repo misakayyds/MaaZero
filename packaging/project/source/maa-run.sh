@@ -230,6 +230,9 @@ if [[ -f "$SCHEDULE_CONTROL_SCRIPT" ]]; then
         IS_CRON_RUN=1
     fi
 fi
+if [[ "${MAA_MASTERY_FAST_WAKE:-0}" == "1" ]]; then
+    IS_CRON_RUN=1
+fi
 CLIENT_TYPE="${MAA_CLIENT_TYPE:-${MAA_RT_CLIENT_TYPE:-Official}}"
 case "$CLIENT_TYPE" in
     Official|Bilibili|YoStarEN|YoStarJP|YoStarKR) ;;
@@ -243,6 +246,9 @@ if [[ -n "${MAA_RT_HTTP_PROXY:-}" ]]; then
     export http_proxy="$MAA_RT_HTTP_PROXY" https_proxy="$MAA_RT_HTTP_PROXY"
     export NO_PROXY="127.0.0.1,localhost,::1" no_proxy="127.0.0.1,localhost,::1"
 fi
+if [[ -n "${MAA_RT_GITHUB_MIRROR:-}" ]]; then
+    export MAA_RT_GITHUB_MIRROR
+fi
 UPDATE_MARKER="$LOG_DIR/last-update-ok"
 MAX_RETRIES=3
 RETRY_DELAY=30
@@ -250,6 +256,7 @@ UPDATE_RETRIES=2
 UPDATE_RETRY_DELAY=20
 UPDATE_TIMEOUT="${MAA_UPDATE_TIMEOUT:-30m}"
 TASK_TIMEOUT="150m"
+MASTERY_FAST_TIMEOUT="45m"
 CLOSING_SCAN_TIMEOUT="20m"
 LONG_RUN_ALERT_AFTER=3600
 LONG_RUN_ALERT_INTERVAL=1800
@@ -258,6 +265,10 @@ SCREENCAP_GEOMETRY_CHECK_AFTER=3
 SCREENCAP_BENCH_SAMPLES=10
 SCREENCAP_WARN_AVG_MS=800
 SCREENCAP_WARN_MAX_MS=2000
+GAME_FREEZE_CHECK_INTERVAL="${GAME_FREEZE_CHECK_INTERVAL:-30}"
+GAME_FREEZE_MIN_FRAMES="${GAME_FREEZE_MIN_FRAMES:-60}"
+GAME_FREEZE_MIN_SECONDS="${GAME_FREEZE_MIN_SECONDS:-120}"
+GAME_FREEZE_MIN_CLICKS="${GAME_FREEZE_MIN_CLICKS:-45}"
 MIN_MEM_AVAILABLE_KB="${MAA_MIN_MEM_AVAILABLE_KB:-1572864}"
 MAX_SWAP_USED_KB="${MAA_MAX_SWAP_USED_KB:-3145728}"
 RUNTIME_MIN_MEM_AVAILABLE_KB="${MAA_RUNTIME_MIN_MEM_AVAILABLE_KB:-524288}"
@@ -308,6 +319,7 @@ PY
 }
 
 MEDICINE_PLAN_SCRIPT="${MAA_MEDICINE_PLAN_SCRIPT:-$MAA_HOME/maa_medicine_service.py}"
+ACTIVITY_AGENT_SCRIPT="${MAA_ACTIVITY_AGENT_SCRIPT:-$MAA_HOME/maa_activity_agent.py}"
 MAA_CORE_CHANNEL="$(resolve_core_channel)"
 MAA_UPDATE_TEST_TIME="${MAA_UPDATE_TEST_TIME:-0}"
 ASST_LOG_DIR="${MAA_ASST_LOG_DIR:-$MAA_STATE_DIR/debug}"
@@ -331,6 +343,8 @@ TASK_STARTED_AT=0
 WATCHDOG_PID=""
 STARTUP_OVERLAY_WATCHDOG_PID=""
 CLEANUP_DONE=0
+RUN_SESSION_PARENT=""
+RUN_SUCCEEDED=0
 CURRENT_SCREENCAP_METHOD=""
 RAW_BY_NC_BLACKLISTED=0
 RAW_HEADER_MISMATCHED=0
@@ -380,6 +394,24 @@ info()  { log "INFO"  "$@"; }
 warn()  { log "WARN"  "$@"; }
 error() { log "ERROR" "$@"; }
 debug() { if [[ -n "$DEBUG" ]]; then log "DEBUG" "$@"; fi; }
+
+trim_log_file() {
+    local f="$1"
+    local max_lines="$2"
+    local keep_lines="$3"
+    local count tmp
+    [[ -f "$f" ]] || return 0
+    count=$(wc -l < "$f" 2>/dev/null | tr -d '[:space:]')
+    [[ "$count" =~ ^[0-9]+$ ]] || return 0
+    if (( count > max_lines )); then
+        tmp="${f}.trim.$$"
+        if tail -n "$keep_lines" "$f" > "$tmp" 2>/dev/null; then
+            mv -f "$tmp" "$f" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+        else
+            rm -f "$tmp" 2>/dev/null || true
+        fi
+    fi
+}
 
 resolve_weekly_task() {
     local config_dir resolved
@@ -766,12 +798,26 @@ cleanup() {
     info "执行清理..."
     stop_startup_overlay_watchdog
     stop_task_watchdog
+    kill_stale_processes
     cleanup_effective_task_config
     if [[ -n "${ACTIVITY_EFFECTIVE_TASK_FILE:-}" ]]; then
         rm -f "$ACTIVITY_EFFECTIVE_TASK_FILE" 2>/dev/null || true
     fi
     ACTIVITY_EFFECTIVE_TASK_FILE=""
     SCHEDULE_CLAIM_TASK_FILE=""
+    if (( RUN_SUCCEEDED == 1 )); then
+        if [[ -n "${RUN_SESSION_PARENT:-}" ]]; then
+            rm -rf -- "$RUN_SESSION_PARENT" 2>/dev/null || true
+        fi
+    else
+        local old_session
+        while IFS= read -r old_session; do
+            [[ -n "$old_session" && -d "$old_session" ]] || continue
+            [[ -n "${RUN_SESSION_PARENT:-}" && "$old_session" == "$RUN_SESSION_PARENT" ]] && continue
+            rm -rf -- "$old_session" 2>/dev/null || true
+        done < <({ ls -1dt /tmp/maa-run-session.* 2>/dev/null || true; } | tail -n +4)
+    fi
+    RUN_SESSION_PARENT=""
     rm -f "$SCREENCAP_METHOD_STATE"
     restore_resolution
     restore_rotation
@@ -784,7 +830,7 @@ cleanup() {
     else
         info "已启用保留游戏前台 (--keep-game-foreground)，跳过关闭明日方舟与自动息屏"
     fi
-    rm -f "$RUNNER_PID_FILE" 2>/dev/null || true
+    rm -f "${RUNNER_PID_FILE:-}" 2>/dev/null || true
     info "清理完成"
 }
 
@@ -807,19 +853,39 @@ kill_stale_processes() {
     if [[ -f "$RUNNER_PID_FILE" ]]; then
         local old_pid
         old_pid=$(cat "$RUNNER_PID_FILE" 2>/dev/null || true)
-        if [[ "$old_pid" == "$$" ]]; then
-            return 0
-        fi
-        if [[ -n "$old_pid" && "$old_pid" =~ ^[0-9]+$ && "$old_pid" != "${PPID:-}" ]] && kill -0 "$old_pid" 2>/dev/null; then
-            local cmdline
-            cmdline=$(tr '\0' ' ' < "/proc/$old_pid/cmdline" 2>/dev/null || true)
-            if [[ "$cmdline" == *"maa"* || "$cmdline" == *"python"* ]]; then
-                info "清理上一次残留的 runner 进程 (PID: $old_pid)..."
-                terminate_runner_pid "$old_pid"
+        if [[ "$old_pid" != "$$" ]]; then
+            if [[ -n "$old_pid" && "$old_pid" =~ ^[0-9]+$ && "$old_pid" != "${PPID:-}" ]] && kill -0 "$old_pid" 2>/dev/null; then
+                local cmdline
+                cmdline=$(tr '\0' ' ' < "/proc/$old_pid/cmdline" 2>/dev/null || true)
+                if [[ "$cmdline" == *"maa"* || "$cmdline" == *"python"* ]]; then
+                    info "清理上一次残留的 runner 进程 (PID: $old_pid)..."
+                    terminate_runner_pid "$old_pid"
+                fi
             fi
+            rm -f "$RUNNER_PID_FILE"
         fi
-        rm -f "$RUNNER_PID_FILE"
     fi
+    if [[ "${DEVICE_SESSION_ACTIVE:-0}" -eq 1 ]] && command -v adb >/dev/null 2>&1; then
+        timeout --foreground 6s adb $ADB_DEVICE shell 'for p in $(/system/bin/ps -A -o PID,ARGS 2>/dev/null | /system/bin/awk '\''$1 ~ /^[0-9]+$/ && ($0 ~ /com\.shxyke\.MaaTouch\.App/ || $0 ~ /sh -c screencap/ || $2 == "screencap" || $2 == "/system/bin/screencap") && $0 !~ /awk/ {print $1}'\''); do [ "$p" = "$$" ] && continue; kill -9 "$p" 2>/dev/null || true; done' >/dev/null 2>&1 || true
+    fi
+}
+
+run_in_new_pgid() {
+    if command -v setsid >/dev/null 2>&1; then
+        exec setsid "$@"
+    else
+        exec "$@"
+    fi
+}
+
+stop_runner_tree() {
+    local pid="${1:-}"
+    if [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]]; then
+        kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+        sleep 2
+        kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+    fi
+    kill_stale_processes
 }
 
 # === 宿主设备与分辨率控制 (通过 ADB 执行) ===
@@ -1738,6 +1804,7 @@ prepare_run_session() {
     local original_config session_parent
     original_config="$(maa dir config)" || return 1
     session_parent=$(mktemp -d /tmp/maa-run-session.XXXXXXXX) || return 1
+    RUN_SESSION_PARENT="$session_parent"
     # Keep the tiny per-run evidence until reboot; never copy the general cache.
     if ! timeout --foreground -k 5s 150s python3 "$RUN_SESSION_SCRIPT" prepare \
         --session "$session_parent/snapshot" --config-dir "$original_config" 2>&1 | tee -a "$LOG_FILE"; then
@@ -2036,8 +2103,8 @@ run_closing_scan() {
 
     [[ -f "$CULTIVATION_RUN_SCRIPT" ]] || return 0
     case "$REQUESTED_TASK" in
-        operator-scan|cultivation-scan)
-            debug "收尾扫描: 扫描任务本身跳过，避免递归"
+        operator-scan|cultivation-scan|cultivation-mastery-fast)
+            debug "收尾扫描: 扫描或快速专精任务本身跳过，避免递归"
             return 0
             ;;
     esac
@@ -2055,6 +2122,68 @@ run_closing_scan() {
     timeout --foreground -k 30s "$CLOSING_SCAN_TIMEOUT" python3 "$CULTIVATION_RUN_SCRIPT" --mode closing-scan \
         --task-file "$task_file" --config-dir "$config_dir" >> "$LOG_FILE" 2>&1 || true
     return 0
+}
+
+check_and_handle_game_render_freeze() {
+    local runner_pid="${1:-}"
+    local detect_out k v
+    local fz_suspect=0 fz_click_loop=0 fz_chain="" fz_task="" fz_action=""
+    local fz_clicks=0 fz_exec=0 fz_size=0 fz_count=0 fz_span=0
+    local game_pid="" resumed="" fps_zero_hits=0
+
+    # 启动阶段由 StartUp 健康门和 STARTUP_RENDER_STALL 独立接管，避免干扰。
+    if [[ "${STARTUP_HEALTH_STATUS:-not_run}" == "running" ]]; then
+        return 1
+    fi
+    [[ -s "$ASST_LOG_DIR/asst.log" && -f "$RUN_SESSION_SCRIPT" ]] || return 1
+
+    detect_out=$(timeout --foreground 8s python3 "$RUN_SESSION_SCRIPT" detect-freeze \
+        --asst-log "$ASST_LOG_DIR/asst.log" \
+        --min-frames "$GAME_FREEZE_MIN_FRAMES" \
+        --min-seconds "$GAME_FREEZE_MIN_SECONDS" \
+        --min-clicks "$GAME_FREEZE_MIN_CLICKS" \
+        --format kv 2>/dev/null || true)
+    [[ -n "$detect_out" ]] || return 1
+
+    while IFS='=' read -r k v; do
+        case "$k" in
+            SUSPECT) fz_suspect="$v" ;;
+            CLICK_LOOP) fz_click_loop="$v" ;;
+            TASKCHAIN) fz_chain="$v" ;;
+            TASK) fz_task="$v" ;;
+            ACTION) fz_action="$v" ;;
+            CLICK_COUNT) fz_clicks="$v" ;;
+            EXEC_TIMES) fz_exec="$v" ;;
+            SAME_SIZE) fz_size="$v" ;;
+            SAME_COUNT) fz_count="$v" ;;
+            SPAN_SECONDS) fz_span="$v" ;;
+        esac
+    done <<< "$detect_out"
+
+    [[ "$fz_suspect" == "1" ]] || return 1
+
+    game_pid=$(timeout --foreground 6s adb $ADB_DEVICE shell pidof "$AK_PACKAGE" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)
+    if [[ ! "$game_pid" =~ ^[0-9]+$ ]]; then
+        return 1
+    fi
+    resumed=$(timeout --foreground 6s adb $ADB_DEVICE shell dumpsys activity activities 2>/dev/null \
+        | grep -E 'mResumedActivity|topResumedActivity|ResumedActivity' | head -n 8 || true)
+    if ! printf '%s\n' "$resumed" | grep -q "$AK_PACKAGE"; then
+        return 1
+    fi
+    fps_zero_hits=$(timeout --foreground 8s adb $ADB_DEVICE logcat -d -t 250 2>/dev/null \
+        | grep -cE "oiface.*${AK_PACKAGE}.*current fps is: 0(\\.0+)?" || true)
+    [[ "$fps_zero_hits" =~ ^[0-9]+$ ]] || fps_zero_hits=0
+
+    if (( fps_zero_hits >= 2 || fz_click_loop == 1 )); then
+        warn "GAME_RENDER_FREEZE: 检测到游戏画面渲染冻结（taskchain=${fz_chain:-unknown} task=${fz_task:-unknown} action=${fz_action:-unknown} same_size=${fz_size:-0} same_count=${fz_count:-0} span=${fz_span:-0}s click_count=${fz_clicks:-0} exec_times=${fz_exec:-0} fps_zero_hits=${fps_zero_hits} game_pid=${game_pid}），提前终止防高温空烧并采集线程栈现场"
+        set_failure_reason "GAME_RENDER_FREEZE"
+        stop_runner_tree "$runner_pid"
+        return 0
+    fi
+
+    debug "GAME_RENDER_FREEZE_PENDING: static frame observed (same_count=${fz_count} span=${fz_span}s click_count=${fz_clicks} fps_zero_hits=${fps_zero_hits}); waiting for corroboration"
+    return 1
 }
 
 run_maa_task() {
@@ -2160,18 +2289,31 @@ run_maa_task() {
         # 培养目标接管：仅在普通日常（非计划模式）且培养已启用时，用培养运行编排替换原始
         # maa run。仍在同一外层任务锁、同一设备预检与看门狗之下；失败禁止自动重跑。
         local cultivation_active=0
+        local mastery_fast_active=0
         local cultivation_config_dir=""
-        if [[ "$REQUESTED_TASK" == "daily" ]] && (( SCHEDULED_MODE == 0 )) &&
-           [[ -f "$CULTIVATION_RUN_SCRIPT" ]]; then
-            # 显式传配置目录：与 runner 使用同一份配置，不依赖子进程里的 maa dir config。
-            cultivation_config_dir="$(maa dir config 2>/dev/null || printf '%s' "$MAA_CONFIG_DIR")"
-            if python3 "$CULTIVATION_RUN_SCRIPT" --mode check \
-                --config-dir "$cultivation_config_dir" >/dev/null 2>>"$LOG_FILE"; then
+        if (( SCHEDULED_MODE == 0 )) && [[ -f "$CULTIVATION_RUN_SCRIPT" ]]; then
+            if [[ "$REQUESTED_TASK" == "cultivation-mastery-fast" ]]; then
+                cultivation_config_dir="$(maa dir config 2>/dev/null || printf '%s' "$MAA_CONFIG_DIR")"
+                mastery_fast_active=1
+            elif [[ "${MAA_ACTIVITY_AGENT_FORCE_TAKEOVER:-0}" == "1" ]]; then
+                cultivation_config_dir="$(maa dir config 2>/dev/null || printf '%s' "$MAA_CONFIG_DIR")"
                 cultivation_active=1
+            elif [[ "$REQUESTED_TASK" == "daily" ]]; then
+                # 显式传配置目录：与 runner 使用同一份配置，不依赖子进程里的 maa dir config。
+                cultivation_config_dir="$(maa dir config 2>/dev/null || printf '%s' "$MAA_CONFIG_DIR")"
+                if python3 "$CULTIVATION_RUN_SCRIPT" --mode check \
+                    --config-dir "$cultivation_config_dir" >/dev/null 2>>"$LOG_FILE"; then
+                    cultivation_active=1
+                elif [[ -f "$ACTIVITY_AGENT_SCRIPT" ]] &&
+                     [[ "$(python3 "$ACTIVITY_AGENT_SCRIPT" needs-takeover --config-dir "$cultivation_config_dir" 2>>"$LOG_FILE" || printf '0')" == "1" ]]; then
+                    export MAA_ACTIVITY_AGENT_FORCE_TAKEOVER=1
+                    cultivation_active=1
+                    info "ACTIVITY_AGENT: 当期活动待自动抄作业首通解锁，临时启用运行编排接管本轮日常"
+                fi
             fi
         fi
 
-        if (( cultivation_active == 0 )) && [[ -f "$CULTIVATION_RUN_SCRIPT" ]]; then
+        if (( cultivation_active == 0 && mastery_fast_active == 0 )) && [[ -f "$CULTIVATION_RUN_SCRIPT" ]]; then
             # 未接管路径（普通/定时/单任务）运行前保守失效龙门币余额：白名单外任务类型
             # （Recruit/Infrast/Custom/未知）视为可能扣款。接管路径由 runtime 按 phase 处理，
             # 避免一上来全失效导致龙门币本永远跳过。state 不存在时该调用零成本直接返回。
@@ -2185,6 +2327,26 @@ run_maa_task() {
             python3 "$CULTIVATION_RUN_SCRIPT" --mode invalidate-for-task \
                 --task-file "$cultivation_precheck_file" --config-dir "$cultivation_config_dir" \
                 >>"$LOG_FILE" 2>&1 || true
+        fi
+
+        if [[ "$REQUESTED_TASK" == "daily" ]] && (( SCHEDULED_MODE == 0 && cultivation_active == 0 )) &&
+           [[ -f "$ACTIVITY_AGENT_SCRIPT" ]]; then
+            local act_agent_cfg
+            act_agent_cfg="$(maa dir config 2>/dev/null || printf '%s' "$MAA_CONFIG_DIR")"
+            local act_agent_src="${EFFECTIVE_TASK_FILE:-$act_agent_cfg/tasks/${task}.toml}"
+            local act_agent_name="${task}-actagent-$$-${attempt}"
+            local act_agent_dest="$act_agent_cfg/tasks/${act_agent_name}.toml"
+            local act_agent_res=""
+            act_agent_res=$(python3 "$ACTIVITY_AGENT_SCRIPT" prepare-daily \
+                --config-dir "$act_agent_cfg" --source "$act_agent_src" --dest "$act_agent_dest" 2>>"$LOG_FILE" || true)
+            if [[ "$act_agent_res" == "overridden" && -f "$act_agent_dest" ]]; then
+                cleanup_effective_task_config
+                EFFECTIVE_TASK_FILE="$act_agent_dest"
+                EFFECTIVE_TASK_NAME="$act_agent_name"
+                info "ACTIVITY_AGENT: 普通日常已动态切换至当期最低净库存活动关卡"
+            else
+                rm -f "$act_agent_dest" 2>/dev/null || true
+            fi
         fi
 
         # 复用此前药OCR及已有收尾库存，只改临时TOML，不新增仓库识别或重入runner。
@@ -2211,30 +2373,63 @@ run_maa_task() {
             fi
         fi
 
-        if (( cultivation_active == 1 )); then
+        if (( mastery_fast_active == 1 )); then
+            runner_kind="cultivation-mastery-fast"
+            info "MASTERY_FAST_RUN: 快速专精轻量唤醒（省略 OperBox，失败不自动重跑）"
+            run_in_new_pgid timeout --foreground -k 30s "$MASTERY_FAST_TIMEOUT" python3 "$CULTIVATION_RUN_SCRIPT" --mode execute-mastery-fast \
+                --config-dir "$cultivation_config_dir" --debug > "$fifo" 2>&1 &
+        elif (( cultivation_active == 1 )); then
             runner_kind="cultivation"
             local cultivation_task_file="${EFFECTIVE_TASK_FILE:-}"
             if [[ -z "$cultivation_task_file" || ! -f "$cultivation_task_file" ]]; then
                 cultivation_task_file="$cultivation_config_dir/tasks/${task}.toml"
             fi
             info "CULTIVATION_RUN: 培养目标已启用，本轮由培养运行编排接管 task=${task} 文件=${cultivation_task_file}（失败不自动重跑）"
-            timeout --foreground -k 30s "$TASK_TIMEOUT" python3 "$CULTIVATION_RUN_SCRIPT" --mode execute \
+            run_in_new_pgid timeout --foreground -k 30s "$TASK_TIMEOUT" python3 "$CULTIVATION_RUN_SCRIPT" --mode execute \
                 --task-file "$cultivation_task_file" --config-dir "$cultivation_config_dir" \
                 --started-at "$medicine_started_at" > "$fifo" 2>&1 &
         else
-            timeout --foreground -k 30s "$TASK_TIMEOUT" python3 "$RUN_SESSION_SCRIPT" exec \
+            run_in_new_pgid timeout --foreground -k 30s "$TASK_TIMEOUT" python3 "$RUN_SESSION_SCRIPT" exec \
                 --session "$MAA_RUN_SESSION" --config-dir "$(maa dir config)" \
                 -- run "$EFFECTIVE_TASK_NAME" --batch > "$fifo" 2>&1 &
         fi
         local runner_pid=$!
+        local echo_runner_stdout=0
+        if [[ -n "$DEBUG" || -t 1 || "${MAA_ECHO_RUNNER_STDOUT:-0}" == "1" ]]; then
+            echo_runner_stdout=1
+        fi
         info "RUNNER_START: kind=$runner_kind pid=$runner_pid fifo=$fifo"
 
-        while IFS= read -r line; do
+        local last_freeze_check freeze_check_interval read_rc now_ts
+        last_freeze_check=$(date +%s)
+        freeze_check_interval="${GAME_FREEZE_CHECK_INTERVAL:-30}"
+        [[ "$freeze_check_interval" =~ ^[0-9]+$ ]] && (( freeze_check_interval >= 5 )) || freeze_check_interval=30
+
+        while true; do
+            read_rc=0
+            if IFS= read -t "$freeze_check_interval" -r line; then
+                read_rc=0
+            else
+                read_rc=$?
+            fi
+            if (( read_rc > 128 )); then
+                last_freeze_check=$(date +%s)
+                if check_and_handle_game_render_freeze "$runner_pid"; then
+                    aborted=1
+                    abort_exit_code=89
+                    break
+                fi
+                continue
+            elif (( read_rc != 0 )) && [[ -z "$line" ]]; then
+                break
+            fi
             if ! printf '%s\n' "$line" >> "$LOG_FILE"; then
                 output_stream_status=94
             fi
-            if ! printf '%s\n' "$line"; then
-                output_stream_status=94
+            if (( echo_runner_stdout == 1 )); then
+                if ! printf '%s\n' "$line"; then
+                    output_stream_status=94
+                fi
             fi
             if (( SCHEDULED_MODE == 1 )); then
                 clean_line=$(printf '%s\n' "$line" | sed $'s/\033\\[[0-9;]*[[:alpha:]]//g')
@@ -2253,7 +2448,7 @@ run_maa_task() {
                                         SCHEDULE_MARK_FAILED=1
                                         SCHEDULE_NO_INFRAST_RETRY=1
                                         persistent_unknown=1
-                                        kill "$runner_pid" 2>/dev/null || true
+                                        stop_runner_tree "$runner_pid"
                                         aborted=1
                                         abort_exit_code=92
                                         break
@@ -2269,7 +2464,7 @@ run_maa_task() {
                                         SCHEDULE_MARK_FAILED=1
                                         SCHEDULE_NO_INFRAST_RETRY=1
                                         persistent_unknown=1
-                                        kill "$runner_pid" 2>/dev/null || true
+                                        stop_runner_tree "$runner_pid"
                                         aborted=1
                                         abort_exit_code=92
                                         break
@@ -2285,7 +2480,7 @@ run_maa_task() {
                                         SCHEDULE_MARK_FAILED=1
                                         SCHEDULE_NO_INFRAST_RETRY=1
                                         persistent_unknown=1
-                                        kill "$runner_pid" 2>/dev/null || true
+                                        stop_runner_tree "$runner_pid"
                                         aborted=1
                                         abort_exit_code=92
                                         break
@@ -2320,9 +2515,7 @@ run_maa_task() {
             elif [[ "$line" == *"StartUp Error"* ]]; then
                 warn "启动健康门失败: StartUp Error，提前停止本次任务并采集现场"
                 capture_task_startup_failure_state
-                kill "$runner_pid" 2>/dev/null || true
-                sleep 2
-                kill -9 "$runner_pid" 2>/dev/null || true
+                stop_runner_tree "$runner_pid"
                 aborted=1
                 abort_exit_code=91
                 break
@@ -2342,9 +2535,7 @@ run_maa_task() {
                         warn "RawByNc 本轮熔断，后续尝试切回 RawWithGzip"
                         apply_resource_patch raw_with_gzip
                     fi
-                    kill "$runner_pid" 2>/dev/null || true
-                    sleep 2
-                    kill -9 "$runner_pid" 2>/dev/null || true
+                    stop_runner_tree "$runner_pid"
                     aborted=1
                     break
                 fi
@@ -2357,10 +2548,22 @@ run_maa_task() {
                     warn "RawByNc 本轮熔断，后续尝试切回 RawWithGzip"
                     apply_resource_patch raw_with_gzip
                 fi
-                kill "$runner_pid" 2>/dev/null || true
-                sleep 2
-                kill -9 "$runner_pid" 2>/dev/null || true
+                stop_runner_tree "$runner_pid"
                 aborted=1
+                break
+            fi
+
+            now_ts=$(date +%s)
+            if (( now_ts - last_freeze_check >= freeze_check_interval )); then
+                last_freeze_check=$now_ts
+                if check_and_handle_game_render_freeze "$runner_pid"; then
+                    aborted=1
+                    abort_exit_code=89
+                    break
+                fi
+            fi
+
+            if (( read_rc != 0 )); then
                 break
             fi
         done < "$fifo"
@@ -2392,10 +2595,16 @@ run_maa_task() {
                 --started-at "$medicine_started_at" --exit-code "$ec" >>"$LOG_FILE" 2>&1 || \
                 warn "MEDICINE_EVIDENCE_FAILED: 未能更新药识别缓存，下一轮禁止猜测用药"
         fi
+        if [[ "$REQUESTED_TASK" == "daily" ]] && (( cultivation_active == 0 )) &&
+           [[ -f "$ACTIVITY_AGENT_SCRIPT" ]]; then
+            python3 "$ACTIVITY_AGENT_SCRIPT" record-daily \
+                --config-dir "$(maa dir config 2>/dev/null || printf '%s' "$MAA_CONFIG_DIR")" \
+                --log-file "$LOG_FILE" --run-id "daily-${TASK_STARTED_AT}-${attempt}" >>"$LOG_FILE" 2>&1 || true
+        fi
 
         # 每轮正常游戏任务收尾一次：刷新干员与库存快照；失败/断链不补扫、不重跑、不改退出码。
         # 接管路径已在自己的 tail 内完成，这里只处理普通/定时/单任务路径。
-        if (( ec == 0 )) && (( cultivation_active == 0 )); then
+        if (( ec == 0 )) && (( cultivation_active == 0 && mastery_fast_active == 0 )); then
             run_closing_scan "$task"
         fi
         stop_startup_overlay_watchdog
@@ -2508,12 +2717,22 @@ run_maa_task() {
                 error "启动健康门失败，不继续盲目重试"
                 return "$ec"
             fi
+            if [[ "$ec" -eq 89 ]]; then
+                error "GAME_RENDER_FREEZE: 游戏画面渲染冻结，已提前止损并保留游戏进程供线程栈采证，不自动重跑"
+                kill_stale_processes
+                return "$ec"
+            fi
             if [[ "$FAILURE_REASON" == "UNSET" ]]; then
                 set_failure_reason "TASK_EXIT_${ec}"
             fi
             if [[ "$ec" -eq 88 || "$ec" -eq 124 || "$ec" -eq 137 ]]; then
                 warn "检测到截图断链、任务超时或被系统杀死，清理 MAA/截图残留进程..."
                 kill_stale_processes
+            fi
+            if (( mastery_fast_active == 1 )); then
+                error "MASTERY_FAST_RUN_FAILED: 快速专精唤醒失败 exit=$ec，不自动重跑（交由独立调度器熔断处理）"
+                set_failure_reason "MASTERY_FAST_RUN_FAILED"
+                return "$ec"
             fi
             if (( cultivation_active == 1 )); then
                 error "CULTIVATION_RUN_FAILED: 培养运行失败 exit=$ec，按防药/副产重复原则本轮不自动重跑"
@@ -2730,6 +2949,31 @@ update_resources_before_run() {
 cleanup_logs() {
     find "$LOG_DIR" -name "maa-*.log" -mtime +30 -delete 2>/dev/null || true
     find "$LOG_DIR" -path "$LOG_DIR/asst/*" -type f -mtime +14 -delete 2>/dev/null || true
+    find "$LOG_DIR" -maxdepth 1 \( -name 'startup-health-*.png' -o -name 'startup-health-*.logcat' -o -name 'startup-health-*.log' -o -name 'startup-failure-*.png' -o -name 'startup-failure-*.logcat' \) -mtime +14 -delete 2>/dev/null || true
+
+    if [[ -d "$FAILURE_SNAPSHOT_DIR" ]]; then
+        find "$FAILURE_SNAPSHOT_DIR" -maxdepth 1 -type d -mtime +"$FAILURE_SNAPSHOT_KEEP_DAYS" -name '20*-exit*' -exec rm -rf -- {} + 2>/dev/null || true
+        find "$FAILURE_SNAPSHOT_DIR" -maxdepth 1 -type f -mtime +"$FAILURE_SNAPSHOT_KEEP_DAYS" -name '20*-exit*.tar.gz' -delete 2>/dev/null || true
+        local snap_dir
+        for snap_dir in "$FAILURE_SNAPSHOT_DIR"/20*-exit*; do
+            if [[ -d "$snap_dir" && -s "${snap_dir}.tar.gz" ]] && tar -tzf "${snap_dir}.tar.gz" >/dev/null 2>&1; then
+                rm -rf -- "$snap_dir" 2>/dev/null || true
+            fi
+        done
+    fi
+
+    if [[ -d "$ASST_LOG_DIR" ]]; then
+        find "$ASST_LOG_DIR" -mindepth 2 -type f \( -name '*.png' -o -name '*.jpg' -o -name '*.bmp' \) -mtime +7 -delete 2>/dev/null || true
+    fi
+
+    trim_log_file "$LOG_DIR/cron-update.log" 1000 500
+    trim_log_file "$LOG_DIR/reboot-watchdog.log" 1000 500
+    if [[ "${MAA_MASTERY_FAST_WAKE:-0}" != "1" ]]; then
+        trim_log_file "$LOG_DIR/mastery-scheduler.log" 2000 1000
+    fi
+    if command -v pgrep >/dev/null 2>&1 && ! pgrep -f "[w]s-scrcpy" >/dev/null 2>&1; then
+        trim_log_file "$LOG_DIR/ws-scrcpy.log" 2000 1000
+    fi
 }
 
 rotate_asst_logs() {
@@ -2744,6 +2988,94 @@ rotate_asst_logs() {
             info "已轮转 MaaCore 日志: $f -> $LOG_DIR/asst/${base}.${ts}"
         fi
     done
+}
+
+capture_game_process_forensics() {
+    local dir="$1"
+    local main_pid=""
+
+    main_pid=$(timeout --foreground 6s adb $ADB_DEVICE shell pidof "$AK_PACKAGE" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)
+
+    timeout --foreground 15s python3 - "$AK_PACKAGE" > "$dir/game-threads.txt" 2>&1 <<'PY' || true
+import sys
+import time
+from pathlib import Path
+
+pkg = sys.argv[1] if len(sys.argv) > 1 else "com.hypergryph.arknights"
+
+def find_game_pids():
+    found = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmd = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+        except OSError:
+            continue
+        if pkg in cmd or "GP7" in cmd or "ace.gshell" in cmd:
+            found.append((int(entry.name), cmd))
+    found.sort(key=lambda item: item[0])
+    return found
+
+def read_threads(pid: int):
+    data = {}
+    task_dir = Path(f"/proc/{pid}/task")
+    if not task_dir.is_dir():
+        return data
+    for tid_dir in task_dir.iterdir():
+        if not tid_dir.name.isdigit():
+            continue
+        try:
+            comm = (tid_dir / "comm").read_text("utf-8", "replace").strip()
+            wchan = (tid_dir / "wchan").read_text("utf-8", "replace").strip()
+            stat_tail = (tid_dir / "stat").read_text("utf-8", "replace").rsplit(") ", 1)[1].split()
+            state = stat_tail[0]
+            ut = int(stat_tail[11])
+            sy = int(stat_tail[12])
+            data[int(tid_dir.name)] = (state, ut, sy, wchan or "none", comm)
+        except Exception:
+            continue
+    return data
+
+pids = find_game_pids()
+if not pids:
+    print(f"game process not running: {pkg}")
+    raise SystemExit(0)
+
+snap1 = {pid: read_threads(pid) for pid, _ in pids}
+time.sleep(0.5)
+snap2 = {pid: read_threads(pid) for pid, _ in pids}
+
+for pid, cmd in pids:
+    print(f"=== PID {pid}: {cmd} (threads={len(snap2.get(pid, {}))}) ===")
+    t1 = snap1.get(pid, {})
+    t2 = snap2.get(pid, {})
+    rows = []
+    for tid, (state, ut, sy, wchan, comm) in t2.items():
+        prev = t1.get(tid)
+        delta = (ut + sy) - (prev[1] + prev[2]) if prev else 0
+        rows.append((delta, ut + sy, tid, state, ut, sy, wchan, comm))
+    rows.sort(reverse=True)
+    for delta, tot, tid, state, ut, sy, wchan, comm in rows[:80]:
+        print(f"delta={delta:3d} tot={tot:8d} tid={tid:<7d} state={state} ut={ut:<7d} st={sy:<7d} wchan={wchan:<28s} comm={comm}")
+PY
+
+    {
+        echo "=== SurfaceFlinger --latency ==="
+        timeout --foreground 8s adb $ADB_DEVICE shell dumpsys SurfaceFlinger --latency "SurfaceView - ${AK_PACKAGE}/com.u8.sdk.U8UnityContext#0" 2>/dev/null | head -n 40 || true
+        echo "=== gfxinfo ==="
+        timeout --foreground 8s adb $ADB_DEVICE shell dumpsys gfxinfo "$AK_PACKAGE" 2>/dev/null | head -n 120 || true
+    } > "$dir/surfaceflinger-state.txt" 2>&1 || true
+
+    if [[ "$main_pid" =~ ^[0-9]+$ ]]; then
+        timeout --foreground 25s adb $ADB_DEVICE shell "/system/bin/debuggerd -b $main_pid" 2>&1 \
+            | head -n 12000 > "$dir/game-backtrace.txt" || true
+        timeout --foreground 20s adb $ADB_DEVICE shell "/system/bin/debuggerd -j $main_pid" 2>&1 \
+            | head -n 6000 > "$dir/game-java-trace.txt" || true
+    else
+        echo "game process not running: $AK_PACKAGE" > "$dir/game-backtrace.txt"
+        echo "game process not running: $AK_PACKAGE" > "$dir/game-java-trace.txt"
+    fi
 }
 
 collect_failure_snapshot() {
@@ -2862,19 +3194,23 @@ collect_failure_snapshot() {
     logcat_since=$(date -d "@$(( started_for_logcat > 120 ? started_for_logcat - 120 : started_for_logcat ))" '+%m-%d %H:%M:%S.000' 2>/dev/null || true)
     if [[ -n "$logcat_since" ]]; then
         timeout --foreground 25s adb $ADB_DEVICE logcat -d -T "$logcat_since" 2>/dev/null \
-            | grep -Ei 'hypergryph|arknights|Unity|GP7|ace\.gshell|AndroidRuntime|FATAL|ANR|crash|tombstone|lowmemorykiller|ActivityManager|ActivityTaskManager|InputDispatcher|Network|OkHttp|SSL|DNS|RefClass|InvocationTargetException|oiface|fps|chromium|MaaTouch|fingerprint' \
+            | grep -Ei 'hypergryph|arknights|Unity|GP7|ace\.gshell|AndroidRuntime|FATAL|ANR|crash|tombstone|lowmemorykiller|ActivityManager|ActivityTaskManager|InputDispatcher|Network|OkHttp|SSL|DNS|RefClass|InvocationTargetException|oiface|fps|chromium|MaaTouch|fingerprint|Adreno|kgsl|BufferQueue|SurfaceFlinger|OplusHansManager|HansManager|libEGL|Vulkan' \
             | tail -n 2000 > "$dir/logcat-filtered.log" 2>/dev/null || true
     else
         timeout --foreground 25s adb $ADB_DEVICE logcat -d 2>/dev/null \
-            | grep -Ei 'hypergryph|arknights|Unity|GP7|ace\.gshell|AndroidRuntime|FATAL|ANR|crash|tombstone|lowmemorykiller|ActivityManager|ActivityTaskManager|InputDispatcher|Network|OkHttp|SSL|DNS|RefClass|InvocationTargetException|oiface|fps|chromium|MaaTouch|fingerprint' \
+            | grep -Ei 'hypergryph|arknights|Unity|GP7|ace\.gshell|AndroidRuntime|FATAL|ANR|crash|tombstone|lowmemorykiller|ActivityManager|ActivityTaskManager|InputDispatcher|Network|OkHttp|SSL|DNS|RefClass|InvocationTargetException|oiface|fps|chromium|MaaTouch|fingerprint|Adreno|kgsl|BufferQueue|SurfaceFlinger|OplusHansManager|HansManager|libEGL|Vulkan' \
             | tail -n 2000 > "$dir/logcat-filtered.log" 2>/dev/null || true
     fi
+    timeout --foreground 15s adb $ADB_DEVICE logcat -d -t 1500 2>/dev/null > "$dir/logcat-recent-full.log" || true
 
     adb $ADB_DEVICE shell "ls -lt /data/tombstones 2>/dev/null | head -n 30" > "$dir/tombstones-list.txt" 2>&1 || true
     adb $ADB_DEVICE shell "for f in \$(ls -t /data/tombstones/tombstone_* 2>/dev/null | head -n 6); do echo ===\$f===; grep -E 'Cmdline|pid:|signal|Abort message|backtrace|#00|#01|#02|#03|#04|/odm|/vendor' \$f 2>/dev/null | head -n 120; done" > "$dir/tombstones-summary.txt" 2>&1 || true
 
+    capture_game_process_forensics "$dir"
+
     tar -czf "$archive" -C "$FAILURE_SNAPSHOT_DIR" "$(basename "$dir")" 2>/dev/null || true
-    if [[ -s "$archive" ]]; then
+    if [[ -s "$archive" ]] && tar -tzf "$archive" >/dev/null 2>&1; then
+        rm -rf -- "$dir" 2>/dev/null || true
         info "失败现场已保存: $archive"
     else
         warn "失败现场目录已保存但打包失败: $dir"
@@ -3385,7 +3721,7 @@ if sanity:
         out.append(f"理智将在 {full_time:%Y-%m-%d %H:%M} 回满。({fmt_duration((full_time - now).total_seconds())} 后)")
 
 fight_stages, fight_results, drops = collect_fight_details(log_lines)
-if not fight_stages:
+if not fight_stages and task != "cultivation-activity-agent-run":
     fight_stages = task_config_stages(task_config_path)
 if fight_stages:
     out.append("作战关卡: " + ", ".join(fight_stages[:4]))
@@ -3408,7 +3744,7 @@ if high_recruit:
     out.append("公招结果:")
     out.extend(high_recruit[-4:])
 
-if any("[技能专精]" in line or "技能专精回调已更新" in line for line in log_lines):
+if any("[技能专精]" in line or "技能专精回调已更新" in line or "快速专精排程更新" in line for line in log_lines):
     mastery_state_path = os.path.join(
         os.environ.get("MAA_CONFIG_DIR", "/root/.config/maa"),
         "cultivation",
@@ -3433,6 +3769,22 @@ if any("[技能专精]" in line or "技能专精回调已更新" in line for lin
             mastery_lines.append(f"{op_name}: {label}{progress_str}")
     if mastery_lines:
         out.append("技能专精: " + "；".join(mastery_lines[:3]))
+    fast_sched = mastery_data.get("fast_schedule") if isinstance(mastery_data, dict) else None
+    if (
+        isinstance(fast_sched, dict)
+        and mastery_data.get("enabled") is True
+        and fast_sched.get("enabled") is True
+    ):
+        fs_status = str(fast_sched.get("status") or "")
+        if fs_status == "armed" and fast_sched.get("next_wake_at"):
+            wake_dt = parse_dt(fast_sched.get("next_wake_at"))
+            if wake_dt is not None:
+                src_label = "精确计时" if fast_sched.get("time_source") == "ocr" else "保守估算"
+                out.append(f"快速专精: 下次预计 {local_naive(wake_dt, 8):%m-%d %H:%M} 自动续训（{src_label}）")
+        elif fs_status == "coalesced" and fast_sched.get("coalesced_into_label"):
+            out.append(f"快速专精: 已合并至 {fast_sched.get('coalesced_into_label')}")
+        elif fs_status == "circuit_open":
+            out.append(f"快速专精: {fast_sched.get('status_label') or '已熔断'}（待常规日常恢复）")
 
 if exit_code != 0:
     interesting = []
@@ -3457,7 +3809,9 @@ if exit_code != 0:
     )
     if sim_dialog_detected:
         interesting.append("系统弹窗遮挡：检测到 Android「未安装 SIM 卡」系统弹窗阻断游戏交互，请检查 SIM 卡槽接触状态。")
-    patterns = ("ERROR", "WARN", "FAILED", "任务失败", "失败现场", "启动健康", "ScreencapFailed", "截图故障诊断", "截图性能异常", "没有稳定的截图通道", "游戏掉线", "重新连接", "Reconnect", "Disconnect", "timeout when reading")
+    if failure_reason == "GAME_RENDER_FREEZE":
+        interesting.append("游戏画面渲染冻结：检测到连续静止帧与 0 FPS/空点循环，已提前止损防高温空烧并采集游戏进程线程栈现场。")
+    patterns = ("ERROR", "WARN", "FAILED", "GAME_RENDER_FREEZE", "任务失败", "失败现场", "启动健康", "ScreencapFailed", "截图故障诊断", "截图性能异常", "没有稳定的截图通道", "游戏掉线", "重新连接", "Reconnect", "Disconnect", "timeout when reading")
     for line in log_lines:
         if any(p in line for p in patterns):
             text = explain_failure_line(line)
@@ -3488,6 +3842,10 @@ PY
 send_tg_notification() {
     local task="$1"
     local exit_code="$2"
+    if [[ "${MAA_SUPPRESS_RUNNER_TG:-0}" == "1" ]]; then
+        info "MAA_SUPPRESS_RUNNER_TG=1: 跳过通用通知（由调度器/专精编排去重发送）"
+        return 0
+    fi
     local message
     message=$(MAA_TG_SCHEDULE_OUTCOME="${SCHEDULE_OUTCOME:-}" build_tg_summary "$task" "$exit_code" "$TASK_STARTED_AT" "${FAILURE_REASON:-UNSET}" "${STARTUP_HEALTH_STATUS:-not_run}" "${STARTUP_HEALTH_REASON:-}" "${STARTUP_HEALTH_SCREEN:-unknown}")
     if [[ "$REQUESTED_TASK" == "daily" ]] && [[ -f "$MEDICINE_PLAN_SCRIPT" ]]; then
@@ -3497,6 +3855,15 @@ send_tg_notification() {
         if [[ -n "$medicine_summary" ]]; then
             message="${message:0:3400}"
             message+=$'\n'"$medicine_summary"
+        fi
+    fi
+    if [[ "$REQUESTED_TASK" == "daily" || "$REQUESTED_TASK" == "cultivation-activity-agent-run" ]] && [[ -f "$ACTIVITY_AGENT_SCRIPT" ]]; then
+        local act_agent_summary
+        act_agent_summary=$(python3 "$ACTIVITY_AGENT_SCRIPT" summary \
+            --config-dir "$(maa dir config 2>/dev/null || printf '%s' "$MAA_CONFIG_DIR")" 2>>"$LOG_FILE" || true)
+        if [[ -n "$act_agent_summary" ]]; then
+            message="${message:0:3400}"
+            message+=$'\n'"$act_agent_summary"
         fi
     fi
     send_tg_message "$message"
@@ -3642,7 +4009,9 @@ EOF
         info "进入启动健康检查模式，不运行完整 MAA 日常任务"
         print_status
         run_startup_health_check || health_exit=$?
-        if (( health_exit != 0 )); then
+        if (( health_exit == 0 )); then
+            RUN_SUCCEEDED=1
+        else
             collect_failure_snapshot "$TASK" "$health_exit"
         fi
         exit "$health_exit"
@@ -3675,6 +4044,7 @@ EOF
         fi
         if benchmark_screencap_methods; then
             info "截图基准测试完成"
+            RUN_SUCCEEDED=1
             exit 0
         fi
         error "截图基准测试失败"
@@ -3683,11 +4053,24 @@ EOF
     fi
 
     local exit_code=0
-    if ! update_resources_before_run; then
-        exit_code=10
-        set_failure_reason "RESOURCE_UPDATE_FAILED"
-        send_tg_notification "$TASK" "$exit_code"
-        exit "$exit_code"
+    local skip_full_update=0
+    if [[ "$REQUESTED_TASK" == "cultivation-mastery-fast" ]] &&
+       [[ -f "$UPDATE_MARKER" && -f "$RESOURCE_DIR/tasks/tasks.json" && -f "$MAA_DATA_DIR/lib/libMaaCore.so" ]]; then
+        local marker_mtime marker_age_s
+        marker_mtime=$(stat -c %Y "$UPDATE_MARKER" 2>/dev/null || echo 0)
+        marker_age_s=$(( $(date +%s) - marker_mtime ))
+        if (( marker_age_s >= 0 && marker_age_s < 86400 )); then
+            skip_full_update=1
+            info "快速专精轻量唤醒：资源于 $(( marker_age_s / 60 )) 分钟前已更新，跳过全量更新检查"
+        fi
+    fi
+    if (( skip_full_update == 0 )); then
+        if ! update_resources_before_run; then
+            exit_code=10
+            set_failure_reason "RESOURCE_UPDATE_FAILED"
+            send_tg_notification "$TASK" "$exit_code"
+            exit "$exit_code"
+        fi
     fi
 
     # 首次启动前作前置环境检查
@@ -3741,10 +4124,15 @@ EOF
         request_reboot_after_startup_render_stall
     fi
 
+    if (( exit_code == 0 )); then
+        RUN_SUCCEEDED=1
+    fi
+
     exit $exit_code
 }
 
 consume_scheduled_daily_skip() {
+    (( SCHEDULED_MODE == 0 )) || return 1
     [[ "$REQUESTED_TASK" == "daily" ]] || return 1
     [[ -f "$SCHEDULE_CONTROL_SCRIPT" ]] || return 1
     python3 "$SCHEDULE_CONTROL_SCRIPT" consume \

@@ -30,24 +30,40 @@ MODES = {
     },
 }
 
+DEFAULT_CONFIG_PATH = "/root/.local/share/maa/resource/config.json"
+
+
 def get_default_config_path() -> Path:
-    res_dir = os.environ.get("MAA_RESOURCE_DIR")
+    explicit = os.environ.get("MAA_CONFIG_JSON_PATH", "").strip()
+    if explicit:
+        return Path(explicit)
+    res_dir = os.environ.get("MAA_RESOURCE_DIR", "").strip()
     if res_dir:
         return Path(res_dir) / "config.json"
-    data_dir = os.environ.get("MAA_DATA_DIR")
+    data_dir = os.environ.get("MAA_DATA_DIR", "").strip()
     if data_dir:
         return Path(data_dir) / "resource" / "config.json"
-    return Path("/root/.local/share/maa/resource/config.json")
+    return Path(DEFAULT_CONFIG_PATH)
+
 
 def write_atomic(target: Path, data: dict) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_fd, tmp_path = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp")
+    handle = None
     try:
-        with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=4, ensure_ascii=False)
-            f.write("\n")
+        handle = os.fdopen(tmp_fd, "w", encoding="utf-8", newline="\n")
+        with handle:
+            json.dump(data, handle, indent=4, ensure_ascii=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp_path, target)
-    except Exception:
+    except BaseException:
+        if handle is None:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
         if os.path.exists(tmp_path):
             try:
                 os.unlink(tmp_path)
@@ -55,14 +71,14 @@ def write_atomic(target: Path, data: dict) -> None:
                 pass
         raise
 
-def main():
+def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description="Patch CompatPOSIXShell into MaaCore config.json")
     parser.add_argument("--source", "-s", type=Path, default=None, help="Input config.json path")
     parser.add_argument("--out", "-o", type=Path, default=None, help="Output config.json path")
     parser.add_argument("--mode", "-m", choices=sorted(MODES), default=None, help="Screencap mode")
     parser.add_argument("--in-place", action="store_true", help="Force overwrite source file")
     parser.add_argument("--dry-run", action="store_true", help="Do not write output to disk")
-    args = parser.parse_args()
+    args = parser.parse_args(argv if argv is not None else [])
 
     mode = args.mode or os.environ.get("MAA_SCREENCAP_MODE", "raw_with_gzip").strip().lower()
     if mode not in MODES:
@@ -82,9 +98,18 @@ def main():
         print(f"Failed to load: {e}", file=sys.stderr)
         sys.exit(1)
 
+    if not isinstance(data, dict):
+        print("Invalid config root object.", file=sys.stderr)
+        sys.exit(1)
+
+    connections = data.get("connection", [])
+    if not isinstance(connections, list):
+        print("Invalid connection list in config.", file=sys.stderr)
+        sys.exit(1)
+
     found = False
-    for conn in data.get("connection", []):
-        if conn.get("configName") == "CompatPOSIXShell":
+    for conn in connections:
+        if isinstance(conn, dict) and conn.get("configName") == "CompatPOSIXShell":
             # Add trailing space so it matches `find(' ')` logic in AdbController.cpp
             conn["ncAddress"] = "echo '127.0.0.1 '"
             conn.update(MODES[mode])
@@ -117,4 +142,4 @@ def main():
         sys.exit(1)
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

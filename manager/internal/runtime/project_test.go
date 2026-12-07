@@ -133,3 +133,78 @@ func TestScanProjectDirRejectsMissingDirectory(t *testing.T) {
 		t.Fatalf("scanProjectDir = %v, want ErrUnsafeProject", err)
 	}
 }
+
+func TestScanProjectDirAcceptsWebUICssAndWoff2Fonts(t *testing.T) {
+	dir := newProjectDir(t)
+	cssBody := ":root { --bg: #0f172a; }\n"
+	woff2Body := string([]byte{'w', 'O', 'F', '2', 0x00, 0x01, '\r', '\n', '\r', 0x00, 0xFF})
+	writeTestFile(t, filepath.Join(dir, "maa-webui.css"), cssBody, 0o644)
+	writeTestFile(t, filepath.Join(dir, "fonts", "lexend-latin.woff2"), woff2Body, 0o644)
+
+	files, err := scanProjectDir(dir)
+	if err != nil {
+		t.Fatalf("scanProjectDir with css/fonts failed: %v", err)
+	}
+	foundFont := false
+	foundCSS := false
+	wantFontHash := sha256.Sum256([]byte(woff2Body))
+	for _, f := range files {
+		if f.Name == "fonts/lexend-latin.woff2" {
+			foundFont = true
+			if f.SHA256 != hex.EncodeToString(wantFontHash[:]) {
+				t.Fatalf("font sha256 = %q, want %q", f.SHA256, hex.EncodeToString(wantFontHash[:]))
+			}
+		}
+		if f.Name == "maa-webui.css" {
+			foundCSS = true
+		}
+	}
+	if !foundFont || !foundCSS {
+		t.Fatalf("expected both css and woff2 in scan result, got %#v", files)
+	}
+}
+
+func TestScanProjectDirRejectsUnsafeAssetLayouts(t *testing.T) {
+	t.Run("invalid woff2 magic", func(t *testing.T) {
+		dir := newProjectDir(t)
+		writeTestFile(t, filepath.Join(dir, "fonts", "fake.woff2"), "NOT_A_WOFF2_FONT", 0o644)
+		if _, err := scanProjectDir(dir); !errors.Is(err, ErrUnsafeProject) {
+			t.Fatalf("scanProjectDir = %v, want ErrUnsafeProject", err)
+		}
+	})
+	t.Run("non-woff2 in fonts", func(t *testing.T) {
+		dir := newProjectDir(t)
+		writeTestFile(t, filepath.Join(dir, "fonts", "evil.sh"), "#!/bin/sh\n", 0o644)
+		if _, err := scanProjectDir(dir); !errors.Is(err, ErrUnsafeProject) {
+			t.Fatalf("scanProjectDir = %v, want ErrUnsafeProject", err)
+		}
+	})
+	t.Run("nested dir in fonts", func(t *testing.T) {
+		dir := newProjectDir(t)
+		writeTestFile(t, filepath.Join(dir, "fonts", "sub", "a.woff2"), "wOF2data", 0o644)
+		if _, err := scanProjectDir(dir); !errors.Is(err, ErrUnsafeProject) {
+			t.Fatalf("scanProjectDir = %v, want ErrUnsafeProject", err)
+		}
+	})
+	t.Run("cr byte in css", func(t *testing.T) {
+		dir := newProjectDir(t)
+		writeTestFile(t, filepath.Join(dir, "maa-webui.css"), "body{}\r\n", 0o644)
+		if _, err := scanProjectDir(dir); !errors.Is(err, ErrUnsafeProject) {
+			t.Fatalf("scanProjectDir = %v, want ErrUnsafeProject", err)
+		}
+	})
+	t.Run("symlink in fonts", func(t *testing.T) {
+		dir := newProjectDir(t)
+		outside := filepath.Join(t.TempDir(), "outside.woff2")
+		writeTestFile(t, outside, "wOF2data", 0o644)
+		if err := os.MkdirAll(filepath.Join(dir, "fonts"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(dir, "fonts", "linked.woff2")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		if _, err := scanProjectDir(dir); !errors.Is(err, ErrUnsafeProject) {
+			t.Fatalf("scanProjectDir = %v, want ErrUnsafeProject", err)
+		}
+	})
+}

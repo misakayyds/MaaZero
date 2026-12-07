@@ -255,6 +255,89 @@ func normalizeRootfsProfile(rootfs string) error {
 	return os.WriteFile(profilePath, []byte(updated), info.Mode().Perm())
 }
 
+const (
+	masterySchedulerScriptName = "maa-mastery-scheduler.py"
+	masterySchedulerCronName   = "maa-mastery-scheduler"
+	masterySchedulerCronBody   = "# Managed by maa-managerd for Fast Mastery V1 scheduler\n" +
+		"SHELL=/bin/bash\n" +
+		"PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n" +
+		"LANG=en_US.UTF-8\n" +
+		"PYTHONDONTWRITEBYTECODE=1\n" +
+		"MAA_HOME=/root/maa-scripts\n" +
+		"MAA_CONFIG_DIR=/root/.config/maa\n" +
+		"MAA_DATA_DIR=/root/.local/share/maa\n" +
+		"MAA_STATE_DIR=/root/.local/state/maa\n" +
+		"MAA_CACHE_DIR=/root/.cache/maa\n" +
+		"MAA_LOG_DIR=/var/log/maa\n" +
+		"MAA_ADB_ADDR=127.0.0.1:5555\n" +
+		"*/5 * * * * root /usr/bin/flock -n -E 0 -o /tmp/maa-mastery-scheduler.lock /usr/bin/env MAA_MASTERY_SCHED_FLOCKED=/tmp/maa-mastery-scheduler.lock /usr/bin/python3 -B /root/maa-scripts/maa-mastery-scheduler.py tick --quiet-noop >> /var/log/maa/mastery-scheduler.log 2>&1\n"
+)
+
+// syncMasterySchedulerCron installs or removes <rootfs>/etc/cron.d/maa-mastery-scheduler
+// to match whether the active read-only project bundle ships maa-mastery-scheduler.py.
+// Using /etc/cron.d keeps the system 5-minute tick isolated from user crontabs and works
+// on existing Debian rootfs images without requiring a rootfs rebuild.
+func syncMasterySchedulerCron(rootfs, bundleDir string) error {
+	etcDir := filepath.Join(rootfs, "etc")
+	if info, err := os.Lstat(etcDir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("rootfs etc path must be a real directory: %s", etcDir)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat rootfs etc dir: %w", err)
+	}
+
+	cronDir := filepath.Join(etcDir, "cron.d")
+	if info, err := os.Lstat(cronDir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("rootfs cron.d path must be a real directory: %s", cronDir)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat rootfs cron.d dir: %w", err)
+	}
+
+	cronPath := filepath.Join(cronDir, masterySchedulerCronName)
+	scriptInfo, err := os.Stat(filepath.Join(bundleDir, masterySchedulerScriptName))
+	hasScheduler := err == nil && scriptInfo.Mode().IsRegular()
+	if !hasScheduler {
+		if err := os.Remove(cronPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove mastery scheduler cron: %w", err)
+		}
+		return nil
+	}
+
+	if err := os.MkdirAll(cronDir, 0755); err != nil {
+		return fmt.Errorf("create rootfs cron.d dir: %w", err)
+	}
+	_ = os.Chmod(cronDir, 0755)
+
+	if existing, err := os.ReadFile(cronPath); err == nil && string(existing) == masterySchedulerCronBody {
+		if info, lerr := os.Lstat(cronPath); lerr == nil && info.Mode().IsRegular() {
+			_ = os.Chmod(cronPath, 0644)
+			return nil
+		}
+	}
+
+	tmpPath := cronPath + ".maa.tmp"
+	_ = os.Remove(tmpPath)
+	if err := os.WriteFile(tmpPath, []byte(masterySchedulerCronBody), 0644); err != nil {
+		return fmt.Errorf("write mastery scheduler cron temp file: %w", err)
+	}
+	if err := os.Chmod(tmpPath, 0644); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("chmod mastery scheduler cron temp file: %w", err)
+	}
+	if info, err := os.Lstat(cronPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		_ = os.Remove(cronPath)
+	}
+	if err := os.Rename(tmpPath, cronPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("install mastery scheduler cron: %w", err)
+	}
+	_ = os.Chmod(cronPath, 0644)
+	return nil
+}
+
 // unmountLIFO unmounts targets in strict reverse order with MNT_DETACH fallback.
 func unmountLIFO(mounter Mounter, stack []string) error {
 	var errs []error

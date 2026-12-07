@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import shutil
 import tempfile
 import tomllib
 import uuid
@@ -33,12 +34,15 @@ WEEKDAY_CRON = {day: (index + 1) % 7 for index, day in enumerate(WEEKDAYS)}
 MANAGED_BEGIN = b"# BEGIN MAA_WEBUI_SCHEDULE"
 MANAGED_END = b"# END MAA_WEBUI_SCHEDULE"
 def _get_daily_runner_path() -> str:
-    return os.environ.get("MAA_RUN_SCRIPT") or str(
-        Path(os.environ.get("MAA_HOME", "/root/maa-scripts")) / "maa-run.sh"
-    )
+    explicit = os.environ.get("MAA_RUN_SCRIPT")
+    if explicit:
+        return explicit
+    home = os.environ.get("MAA_HOME", "/root/maa-scripts").rstrip("/")
+    return f"{home}/maa-run.sh"
 
 def _get_cron_log_path() -> str:
-    return str(Path(os.environ.get("MAA_LOG_DIR", "/var/log/maa")) / "cron.log")
+    log_dir = os.environ.get("MAA_LOG_DIR", "/var/log/maa").rstrip("/")
+    return f"{log_dir}/cron.log"
 
 _CRON_FIELD = rb"[^ \t;&|`$()<>]+"
 _DAILY_ARGUMENT = (
@@ -785,6 +789,7 @@ def render_managed_crontab(
 SCHEDULE_MANIFEST = "infrast-schedule.json"
 BACKUP_DIR_PARTS = ("backups", "infrast-schedule")
 LATEST_ACTIVATION = "latest-activation.json"
+MAX_RETAINED_TX_BACKUPS = 10
 SOURCE_HASH_KEYS = (
     "json",
     "schedule_manifest",
@@ -1784,6 +1789,81 @@ def _rollback_journal(
     }
 
 
+def _prune_transaction_backups(
+    config_dir: Path,
+    current_transaction_id: str,
+    *,
+    max_retained: int = MAX_RETAINED_TX_BACKUPS,
+) -> list[str]:
+    """Prune old terminal transaction backup dirs while protecting active state."""
+    if max_retained < 1:
+        return []
+    root = _backup_root(config_dir)
+    if root.is_symlink() or not root.is_dir():
+        return []
+
+    protected_ids: set[str] = {current_transaction_id}
+    latest_path = root / LATEST_ACTIVATION
+    if latest_path.exists() or latest_path.is_symlink():
+        try:
+            pointer, _ = _load_json_strict(
+                latest_path, "snapshot_missing", "snapshot_invalid"
+            )
+        except ScheduleError:
+            return []
+        snapshot_id = pointer.get("snapshot_id")
+        if not isinstance(snapshot_id, str) or not snapshot_id:
+            return []
+        protected_ids.add(snapshot_id)
+
+    terminal_dirs: list[tuple[int, str, Path]] = []
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return []
+
+    for entry in entries:
+        if entry.name == LATEST_ACTIVATION or entry.is_symlink() or not entry.is_dir():
+            continue
+        journal_path = entry / "transaction.json"
+        if journal_path.is_symlink() or not journal_path.is_file():
+            continue
+        try:
+            journal, _ = _load_json_strict(
+                journal_path, "snapshot_invalid", "snapshot_invalid"
+            )
+        except ScheduleError:
+            continue
+        if journal.get("state") not in ("committed", "rolled_back"):
+            continue
+        try:
+            mtime_ns = entry.stat().st_mtime_ns
+        except OSError:
+            continue
+        terminal_dirs.append((mtime_ns, entry.name, entry))
+
+    if len(terminal_dirs) <= max_retained:
+        return []
+
+    terminal_dirs.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    keep_names = (
+        {name for _mtime, name, _path in terminal_dirs[:max_retained]} | protected_ids
+    )
+
+    pruned: list[str] = []
+    for _mtime, name, entry in terminal_dirs[max_retained:]:
+        if name in keep_names:
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            shutil.rmtree(entry)
+            pruned.append(name)
+        except OSError:
+            continue
+    return pruned
+
+
 def _apply_transaction(
     config_dir: Path,
     transaction_id: str,
@@ -1835,7 +1915,6 @@ def _apply_transaction(
                 raise OSError("crontab read-back did not match installed bytes")
         journal["state"] = "committed"
         _write_journal(io, journal_path, journal)
-        return {"status": "committed", "transaction_id": transaction_id}
     except Exception:
         try:
             current = io.read_crontab()
@@ -1851,6 +1930,11 @@ def _apply_transaction(
                 "事务失败且检测到外部修改，已保留 journal",
             )
         raise
+    try:
+        _prune_transaction_backups(config_dir, transaction_id)
+    except Exception:
+        pass
+    return {"status": "committed", "transaction_id": transaction_id}
 
 
 def commit_schedule_change(
