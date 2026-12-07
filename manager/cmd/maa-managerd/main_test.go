@@ -19,7 +19,7 @@ func TestVersionAndRejectedCommands(t *testing.T) {
 	if err := run([]string{"version"}, &out); err != nil {
 		t.Fatal(err)
 	}
-	if out.String() != "0.1.1\n" {
+	if out.String() != "0.2.0\n" {
 		t.Fatal(out.String())
 	}
 	for _, args := range [][]string{{}, {"shell", "id"}, {"serve", "--listen", "0.0.0.0:8088"}} {
@@ -51,7 +51,7 @@ func TestDaemonVersionIsSingleSourced(t *testing.T) {
 	if got := strings.TrimSpace(out.String()); got != daemonVersion() {
 		t.Fatalf("cli reports %q but the daemon reports %q", got, daemonVersion())
 	}
-	if !strings.HasPrefix(daemonVersion(), "0.1.") {
+	if !strings.HasPrefix(daemonVersion(), "0.2.") {
 		t.Fatalf("packaged version drifted: %q", daemonVersion())
 	}
 }
